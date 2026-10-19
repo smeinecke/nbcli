@@ -14,6 +14,9 @@ dcim.locations:
 dcim.rack_roles:
 
 dcim.racks:
+  # 'role: <name>' resolves via dcim.rack_roles (not ipam.roles)
+  dcim.rack_roles:
+    alias: role
 
 dcim.rack_reservations:
 
@@ -102,6 +105,9 @@ ipam.prefixes:
   lookup: prefix
   reply:
   - [prefix, prefix]
+  # 'role: <name>' on a prefix resolves via ipam.roles
+  ipam.roles:
+    alias: role
   ipam.ip_addresses:
     lookup: address
     reply:
@@ -117,11 +123,19 @@ ipam.prefixes:
 ipam.ip_addresses:
   alias: address
   lookup: address
+  # 'role' on an ip_address is a choice field, not a reference to ipam.roles -
+  # declaring it 'literal' keeps 'role: vip' (create/filter args) and
+  # 'role: vip' (yaml) as plain field values.
+  literal:
+  - role
   reply:
   - [address, address]
 
 ipam.vlan_groups:
 ipam.vlans:
+  # 'role: <name>' on a vlan resolves via ipam.roles
+  ipam.roles:
+    alias: role
 ipam.services:
 
 virtualization.cluster_types:

@@ -20,6 +20,27 @@ def test_default_alias_strips_one_plural_s():
     assert rm.get("device").model == "dcim.devices"
 
 
+def test_literal_fields_parse_per_model():
+    """'literal' in a res block lists fields that are never references."""
+    rm = ResMgr(
+        **{
+            "ipam.ip_addresses": {"alias": "address", "literal": ["role"]},
+            "dcim.devices": {},
+        }
+    )
+    res = rm.get("address")
+    assert res is not None
+    assert res.literal == ("role",)
+    # models without a literal list get an empty tuple
+    assert rm.get("device").literal == ()
+
+
+def test_literal_scalar_is_normalized():
+    """'literal: role' (scalar) behaves like a one-item list."""
+    rm = ResMgr(**{"ipam.ip_addresses": {"literal": "role"}})
+    assert rm.get("ipam.ip_addresses").literal == ("role",)
+
+
 def test_auto_cast_basics():
     """auto_cast converts true/false/none/json and leaves the rest alone."""
     assert auto_cast("true") is True

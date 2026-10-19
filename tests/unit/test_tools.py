@@ -88,3 +88,68 @@ def test_res_arg_still_resolves():
     nb.dcim.sites.filter.assert_called_once_with(name="DC1")
     assert nb_args.kwargs == {"site_id": 7}
     assert not nb_args.failed
+
+
+def test_literal_field_colon_becomes_kwarg():
+    """'role:vip' on an address is a choice-field value, not an ipam.roles lookup."""
+    nb = _netbox()
+    nb_args = NbArgs(nb, model="address")
+
+    nb_args.proc("role:vip")
+
+    nb.ipam.roles.filter.assert_not_called()
+    assert nb_args.kwargs == {"role": "vip"}
+    assert not nb_args.failed
+
+
+def test_model_scoped_res_arg_prefers_children():
+    """'role:X' on a device resolves dcim.device_roles, not global ipam.roles."""
+    nb = _netbox()
+    nb.dcim.device_roles.filter.return_value = iter([MagicMock(id=9)])
+    nb_args = NbArgs(nb, model="device")
+
+    nb_args.proc("role:web")
+
+    nb.dcim.device_roles.filter.assert_called_once_with(name="web")
+    nb.ipam.roles.filter.assert_not_called()
+    assert nb_args.kwargs == {"role_id": 9}
+    assert not nb_args.failed
+
+
+def test_prefix_role_resolves_ipam_roles_via_child():
+    """'role:X' on a prefix resolves ipam.roles via its declared child."""
+    nb = _netbox()
+    nb.ipam.roles.filter.return_value = iter([MagicMock(id=4)])
+    nb_args = NbArgs(nb, model="prefix")
+
+    nb_args.proc("role:prod")
+
+    nb.ipam.roles.filter.assert_called_once_with(name="prod")
+    assert nb_args.kwargs == {"role_id": 4}
+    assert not nb_args.failed
+
+
+def test_rack_role_resolves_rack_roles_via_child():
+    """'role:X' on a rack resolves dcim.rack_roles via its declared child."""
+    nb = _netbox()
+    nb.dcim.rack_roles.filter.return_value = iter([MagicMock(id=2)])
+    nb_args = NbArgs(nb, model="rack")
+
+    nb_args.proc("role:servers")
+
+    nb.dcim.rack_roles.filter.assert_called_once_with(name="servers")
+    assert nb_args.kwargs == {"role_id": 2}
+    assert not nb_args.failed
+
+
+def test_res_arg_without_model_uses_global_alias():
+    """Without model context 'role:X' keeps resolving via the global alias."""
+    nb = _netbox()
+    nb.ipam.roles.filter.return_value = iter([MagicMock(id=4)])
+    nb_args = NbArgs(nb)
+
+    nb_args.proc("role:prod")
+
+    nb.ipam.roles.filter.assert_called_once_with(name="prod")
+    assert nb_args.kwargs == {"role_id": 4}
+    assert not nb_args.failed

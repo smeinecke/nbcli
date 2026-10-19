@@ -118,7 +118,12 @@ class Upsert:
         rstr = key.split(":")[0].rstrip("^")
         res = self.res.get(rstr) or self.netbox.nbcli.rm.get(rstr)
 
-        if res:
+        if rstr in self.res.literal:
+            # The key is a declared literal field of this model (e.g. the
+            # 'role' choice field on ip_addresses) - plain data, never a
+            # reference even if another model claims the alias globally.
+            self.args.update(key, value)
+        elif res:
             if (":" in key) and (value is None):
                 self.children.append((key, {}, res))
             elif isinstance(value, (dict, list)):

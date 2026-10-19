@@ -18,10 +18,15 @@ Reply = namedtuple("Reply", ["get", "post", "patch"])
 class ResMgr:
     """Store and retrieve Resolve objects."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, literal=(), **kwargs):
         """Populate ResMgr with Resolve objects based on args/kwargs."""
         self._res = None
         self._resl = []
+        # field names that must never be treated as references (e.g. choice
+        # fields whose name collides with another model's alias)
+        if isinstance(literal, str):
+            literal = (literal,)
+        self.literal = tuple(literal or ())
 
         if args:
             self._res = Resolve(*args)
@@ -45,6 +50,7 @@ class ResMgr:
         alias = data.pop("alias", model.split(".")[-1].removesuffix("s"))
         lookup = data.pop("lookup", "name")
         reply = data.pop("reply", {})
+        literal = data.pop("literal", ())
         if isinstance(reply, list):
             reply = Reply(
                 tuple([tuple(i) for i in reply]),
@@ -58,7 +64,7 @@ class ResMgr:
             patch = reply.pop("patch", post)
             reply = Reply(get, post, patch)
 
-        self._resl.append(ResMgr(model, alias, lookup, reply, **data))
+        self._resl.append(ResMgr(model, alias, lookup, reply, literal=literal, **data))
 
     def __repr__(self):
         """."""

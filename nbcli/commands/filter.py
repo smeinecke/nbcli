@@ -31,7 +31,7 @@ class Filter:
         ud = ud or []
         de = de or []
 
-        nba = NbArgs(netbox)
+        nba = NbArgs(netbox, model=model)
 
         if list_all:
             full_count = self.model.count()
@@ -86,11 +86,11 @@ class Filter:
             if delete:
                 self.delete(result)
             elif ud:
-                ud_nba = NbArgs(netbox, action="patch")
+                ud_nba = NbArgs(netbox, action="patch", model=model)
                 ud_nba.proc(*ud)
                 self.update(result, ud_nba)
             elif de:
-                de_nba = NbArgs(netbox)
+                de_nba = NbArgs(netbox, model=model)
                 de_nba.proc(*de[1:])
                 self.detail(result, de[0], *de_nba.args, **de_nba.kwargs)
             else:
@@ -107,11 +107,17 @@ class Filter:
         if self.yes:
             ans = "yes"
         else:
-            ans = input(
-                "Delete {}?\n* {}\n(yes) to delete: ".format(
-                    obj.__class__.__name__, "\n* ".join(anslist)
+            try:
+                ans = input(
+                    "Delete {}? ('-y' skips this prompt)\n* {}\n(yes) to delete: ".format(
+                        obj.__class__.__name__, "\n* ".join(anslist)
+                    )
                 )
-            )
+            except EOFError:
+                self.result = (
+                    "Aborting! Confirmation required - re-run with '-y'/'--yes' (or pipe 'yes')."
+                )
+                return
         if ans.lower() == "yes":
             dellist = list()
             for obj in result:
@@ -133,11 +139,17 @@ class Filter:
         if self.yes:
             ans = "yes"
         else:
-            ans = input(
-                "Update {} with {}?\n* {}\n(yes) to update: ".format(
-                    obj.__class__.__name__, str(nba.kwargs), "\n* ".join(anslist)
+            try:
+                ans = input(
+                    "Update {} with {}? ('-y' skips this prompt)\n* {}\n(yes) to update: ".format(
+                        obj.__class__.__name__, str(nba.kwargs), "\n* ".join(anslist)
+                    )
                 )
-            )
+            except EOFError:
+                self.result = (
+                    "Aborting! Confirmation required - re-run with '-y'/'--yes' (or pipe 'yes')."
+                )
+                return
         if ans.lower() == "yes":
             udlist = list()
             for obj in result:

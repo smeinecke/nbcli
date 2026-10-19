@@ -34,7 +34,8 @@ Use these as quick reference, but verify exact options in the docs and `--help` 
 - `nbcli filter <model> [args...]` - filter by search term, keyword args, auto-resolve (`object:name`), and compound-resolve (`object::object:name`).
   - Output controls: `--json`, `--detail`, `--view VIEW`, `--cols COLS ...`, `--sort FIELD ...`, `--delim SEP`, `--nh`, `--dl`.
   - `--cols` also trims `--json` output to the listed attribute paths; `--sort` orders IPs/numerics numerically (`--sort=-FIELD` for descending); `--delim SEP` joins columns (e.g. `|`, `\t`) for `cut`/`awk`/`xargs` pipelines. Never post-process `--json` with python/jq just to pick fields or sort - use `--cols` and `--sort` instead.
-  - Mutating flags: `-D` (delete), `--ud` (update) - prompt for confirmation unless `-y`/`--yes` is passed.
+  - Mutating flags: `-D` (delete), `--ud` (update) - prompt for confirmation. Non-interactive use MUST pass `-y`/`--yes` (never pipe `yes`); with no stdin the prompt aborts cleanly.
+  - `object:name` resolution is scoped to the model: `role` resolves `dcim.device_roles` on devices/VMs, `dcim.rack_roles` on racks, `ipam.roles` on prefixes/vlans. On `address`, `role` is a choice field - use `role=vip` (or `role:vip`, treated as the same literal).
 - `nbcli create <file.yml>` - create/update NetBox objects from YAML; nested objects and aliases are resolved using `nbcli/core/resolve_reference.yml`.
 - `nbcli ipblocks <prefix> [--ongoing N] [--pick N] [--json]` - list free contiguous IP blocks in a prefix; `--pick N` prints the first N free IPs from one contiguous block.
 - `nbcli ipclaim <prefix> <fqdn> [--address IP] [--description TXT] [--status STATUS] [--json]` - claim the next free (or a given) IP in a prefix and set its `dns_name`; with netbox-dns IPAM coupling, managed A/PTR records are created automatically.

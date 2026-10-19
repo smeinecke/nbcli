@@ -193,6 +193,13 @@ nbcli filter device rack:1.1:1.2
     nbcli filter device rack:status=reserved
     ```
 
+    Auto-resolve is scoped to the filtered model - `role:web` on a device
+    looks up `dcim.device_roles`, on a rack `dcim.rack_roles`, on a prefix
+    or vlan `ipam.roles`. Fields declared `literal` for the model (choice
+    fields like `role` on ip addresses) are passed through as plain keyword
+    arguments instead - `nbcli filter address role:vip` is equivalent to
+    `role=vip`.
+
 ## Compound-resolve arguments [WIP]
 
 Any argument containing a `::` will be considered a compound-resolve argument
@@ -213,7 +220,10 @@ nbcli filter interface eth device::rack:1.1
 ## Modifying results
 
 Results from the filter can be updated or deleted. You will be prompted
-to confirm when updating or deleting unless `--yes` is given.
+to confirm when updating or deleting unless `-y`/`--yes` is given - use it
+in scripts and agent pipelines rather than piping `yes`. If the prompt gets
+no input at all (e.g. stdin is closed), the command aborts cleanly instead
+of modifying anything.
 
 ### Updating
 

@@ -41,9 +41,16 @@ address:
 
 A field whose value is another object's lookup value is resolved to that
 object automatically (`site: DC 1` on a device resolves to the site named
-"DC 1"). A field that names the object's own model — `address` on an
+"DC 1"). Resolution is scoped to the object's model — `role` on a `device`
+or `virtual_machine` looks up `dcim.device_roles`, on a `rack`
+`dcim.rack_roles`, on a `prefix` or `vlan` `ipam.roles`.
+
+A field that names the object's own model — `address` on an
 `address`, `prefix` on a `prefix` — is always treated as a literal value,
-never as a reference.
+never as a reference. The same applies to fields declared `literal` in
+`resolve_reference.yml` for the model — e.g. `role` on an `address` is a
+plain choice field (`role: vip` sets the value `vip`), not a reference to
+an ipam role object.
 
 ### Upsert form
 

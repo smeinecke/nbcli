@@ -212,6 +212,17 @@ def test_run_skips_empty_yaml_documents(tmp_path):
     cmd.netbox.dcim.regions.create.assert_called_once_with(name="NY", slug="ny")
 
 
+def test_literal_role_field_is_data_not_reference():
+    """'role: vip' on an address is a choice field - never an ipam.roles lookup."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+
+    _upsert(nb, {"address": [{"address": "10.0.0.3/24", "role": "vip"}]})
+
+    nb.ipam.roles.filter.assert_not_called()
+    ep.create.assert_called_once_with(address="10.0.0.3/24", role="vip")
+
+
 def test_role_field_resolves_to_device_role_id():
     """'role: X' on a device resolves via the nested dcim.device_roles entry."""
     nb = _netbox()
