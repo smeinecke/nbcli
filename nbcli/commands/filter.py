@@ -114,9 +114,7 @@ class Filter:
                     )
                 )
             except EOFError:
-                self.result = (
-                    "Aborting! Confirmation required - re-run with '-y'/'--yes' (or pipe 'yes')."
-                )
+                self.result = "Aborting! Confirmation required - re-run with '-y'/'--yes'."
                 return
         if ans.lower() == "yes":
             dellist = list()
@@ -146,9 +144,7 @@ class Filter:
                     )
                 )
             except EOFError:
-                self.result = (
-                    "Aborting! Confirmation required - re-run with '-y'/'--yes' (or pipe 'yes')."
-                )
+                self.result = "Aborting! Confirmation required - re-run with '-y'/'--yes'."
                 return
         if ans.lower() == "yes":
             udlist = list()
