@@ -40,7 +40,7 @@ def test_own_lookup_field_is_literal_data():
 
     _upsert(nb, {"address": [{"address": "10.0.0.1/24", "dns_name": "a.example.com"}]})
 
-    ep.filter.assert_not_called()
+    ep.filter.assert_called_once_with(address="10.0.0.1/24")
     ep.create.assert_called_once_with(address="10.0.0.1/24", dns_name="a.example.com")
 
 
@@ -51,7 +51,7 @@ def test_own_lookup_field_is_literal_data_prefix():
 
     _upsert(nb, {"prefix": [{"prefix": "10.0.0.0/24", "status": "active"}]})
 
-    ep.filter.assert_not_called()
+    ep.filter.assert_called_once_with(prefix="10.0.0.0/24")
     ep.create.assert_called_once_with(prefix="10.0.0.0/24", status="active")
 
 
@@ -73,11 +73,14 @@ def test_self_model_reference_alias_still_resolves():
     nb = _netbox()
     parent = MagicMock(name="region")
     parent.id = 3
-    nb.dcim.regions.filter.return_value = [parent]
+    nb.dcim.regions.filter.side_effect = [[], [parent]]
 
     _upsert(nb, {"region": [{"name": "NY", "slug": "ny", "parent": "USA"}]})
 
-    nb.dcim.regions.filter.assert_called_once_with(name="USA")
+    assert nb.dcim.regions.filter.call_args_list == [
+        call(name="NY"),
+        call(name="USA"),
+    ]
     nb.dcim.regions.create.assert_called_once_with(name="NY", slug="ny", parent=3)
 
 
@@ -163,7 +166,10 @@ def test_nested_address_list_under_prefix():
         },
     )
 
-    nb.ipam.ip_addresses.filter.assert_not_called()
+    assert nb.ipam.ip_addresses.filter.call_args_list == [
+        call(parent="10.0.9.0/24", address="10.0.9.5/24"),
+        call(parent="10.0.9.0/24", address="10.0.9.6/24"),
+    ]
     nb.ipam.ip_addresses.create.assert_has_calls(
         [call(address="10.0.9.5/24", dns_name="n1"), call(address="10.0.9.6/24")]
     )
@@ -269,3 +275,154 @@ def test_scalar_model_data_skipped(caplog):
 
     assert "must be a mapping" in caplog.text
     nb.dcim.regions.create.assert_not_called()
+
+
+def test_list_form_updates_existing_lookup_match():
+    """List-form objects with their lookup field upsert instead of duplicating."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    obj = MagicMock(name="address")
+    ep.filter.return_value = [obj]
+
+    _upsert(nb, {"address": [{"address": "10.30.30.30/25", "dns_name": "new.example.com"}]})
+
+    ep.filter.assert_called_once_with(address="10.30.30.30/25")
+    ep.create.assert_not_called()
+    obj.update.assert_called_once_with(
+        {"address": "10.30.30.30/25", "dns_name": "new.example.com"}
+    )
+
+
+def test_tag_names_resolve_to_ids():
+    """Tag names in the universal 'tags' list are resolved before create/update."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    tag1 = MagicMock(name="tag-internal")
+    tag1.id = 11
+    tag2 = MagicMock(name="tag-production")
+    tag2.id = 12
+    nb.extras.tags.filter.side_effect = [[tag1], [tag2]]
+
+    _upsert(
+        nb,
+        {
+            "address": [
+                {
+                    "address": "10.30.30.31/25",
+                    "tags": ["Internal", "Production"],
+                }
+            ]
+        },
+    )
+
+    assert nb.extras.tags.filter.call_args_list == [
+        call(name="Internal"),
+        call(name="Production"),
+    ]
+    ep.create.assert_called_once_with(address="10.30.30.31/25", tags=[11, 12])
+
+
+def test_tag_slug_fallback_resolves_to_id():
+    """A tag value that is not a name is tried as a slug before giving up."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    tag = MagicMock(name="tag-internal")
+    tag.id = 11
+    nb.extras.tags.filter.side_effect = [[], [tag]]
+
+    _upsert(nb, {"address": [{"address": "10.30.30.32/25", "tags": ["internal"]}]})
+
+    assert nb.extras.tags.filter.call_args_list == [
+        call(name="internal"),
+        call(slug="internal"),
+    ]
+    ep.create.assert_called_once_with(address="10.30.30.32/25", tags=[11])
+
+
+def test_unresolved_tag_skips_tags_field(caplog):
+    """An unresolvable tag must not be sent as an invalid string value."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    nb.extras.tags.filter.return_value = []
+
+    with caplog.at_level(logging.WARNING, logger="nbcli.test"):
+        _upsert(nb, {"address": [{"address": "10.30.30.36/25", "tags": ["Missing"]}]})
+
+    assert "Skipping 'tags'" in caplog.text
+    ep.create.assert_called_once_with(address="10.30.30.36/25")
+
+
+def test_null_tags_clear_the_relation():
+    """'tags: null' clears tags instead of attempting tag resolution."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+
+    _upsert(nb, {"address": [{"address": "10.30.30.37/25", "tags": None}]})
+
+    nb.extras.tags.filter.assert_not_called()
+    ep.create.assert_called_once_with(address="10.30.30.37/25", tags=[])
+
+
+def test_choice_labels_normalize_to_api_values():
+    """Display labels shown in table output round-trip to API choice values."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.return_value = {
+        "status": [{"value": "active", "display_name": "Active"}],
+        "role": [{"value": "vip", "display_name": "VIP"}],
+    }
+
+    _upsert(
+        nb,
+        {"address": [{"address": "10.30.30.33/25", "status": "Active", "role": "VIP"}]},
+    )
+
+    ep.create.assert_called_once_with(address="10.30.30.33/25", status="active", role="vip")
+
+
+def test_choice_mapping_shape_normalizes_to_api_value():
+    """A value-to-label choice mapping is normalized as display metadata too."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.return_value = {"status": {"active": "Active"}}
+
+    _upsert(nb, {"address": [{"address": "10.30.30.34/25", "status": "Active"}]})
+
+    ep.create.assert_called_once_with(address="10.30.30.34/25", status="active")
+
+
+def test_choice_metadata_failure_is_nonfatal():
+    """If OPTIONS metadata is unavailable, the original value is sent."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.side_effect = ValueError("unexpected OPTIONS response")
+
+    _upsert(nb, {"address": [{"address": "10.30.30.35/25", "status": "Active"}]})
+
+    ep.create.assert_called_once_with(address="10.30.30.35/25", status="Active")
+
+
+def test_caret_existing_child_applies_parent_args_once():
+    """'model:lookup^' must not duplicate parent reply fields on PATCH data."""
+    nb = _netbox()
+    device_type = MagicMock(name="device_type")
+    device_type.id = 5
+    nb.dcim.device_types.filter.return_value = [device_type]
+    template = MagicMock(name="interface_template")
+    nb.dcim.interface_templates.filter.return_value = [template]
+
+    _upsert(
+        nb,
+        {"device_type:T600": {"interface_template:Mgmt^": {"type": "1000base-t"}}},
+    )
+
+    nb.dcim.interface_templates.filter.assert_called_once_with(name="Mgmt")
+    update_kwargs = template.update.call_args.args[0]
+    assert update_kwargs["device_type"] == 5

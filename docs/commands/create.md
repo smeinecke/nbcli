@@ -29,8 +29,11 @@ Usage Examples:
 ## YAML file format
 
 Each top-level key names an object type (alias or model, e.g. `address` or
-`ipam.ip_addresses`). The value is either a list of objects to create, or a
-mapping of fields.
+`ipam.ip_addresses`). The value is either a list of objects or a mapping of
+fields. When an object contains its lookup field (`address` in this example),
+nbcli first looks for a matching existing object and updates it; otherwise it
+creates a new object. The lookup is expected to identify at most one object;
+ambiguous matches abort with an error.
 
 ```yaml
 address:
@@ -51,6 +54,22 @@ never as a reference. The same applies to fields declared `literal` in
 `resolve_reference.yml` for the model — e.g. `role` on an `address` is a
 plain choice field (`role: vip` sets the value `vip`), not a reference to
 an ipam role object.
+
+Tag names or slugs in the universal `tags` list are resolved to tag IDs before
+the object is sent to NetBox:
+
+```yaml
+address:
+- address: 10.0.0.1/24
+  tags:
+  - Internal
+  - production
+```
+
+For choice fields, both API values (`active`, `vip`) and display labels
+(`Active`, `VIP`) are accepted when the NetBox instance exposes choice metadata
+through its OPTIONS API. Labels are matched case-insensitively and converted to
+the corresponding API value.
 
 ### Upsert form
 

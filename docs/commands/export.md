@@ -62,9 +62,11 @@ $ nbcli export prefix tenant:ENCOM -f prefixes.yml
 
 ## Upsert form
 
-With `--upsert` each object is exported as a `model:lookup` key, so re-importing
-the file updates existing objects instead of only creating new ones (see
-[create](create.md#upsert-form)).
+With `--upsert` each object is exported as an explicit `model:lookup` key (see
+[create](create.md#upsert-form)). The lookup field itself is then encoded in the
+key instead of repeated in the object mapping. List-form exports already contain
+the lookup field for most models, so current `nbcli create` versions also update
+matching objects when re-importing the default export format.
 
 ```yaml
 $ nbcli export device --upsert

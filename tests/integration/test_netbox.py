@@ -1,9 +1,11 @@
 """Integration tests that run against a live NetBox Docker instance."""
 
+import json
 import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -52,6 +54,19 @@ def nbcli_env(tmp_path_factory):
     return env
 
 
+def _api_get(path, params=None):
+    """GET a NetBox API path with the test token and return decoded JSON."""
+    query = ""
+    if params:
+        query = "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        f"{NETBOX_URL}/api/{path}{query}",
+        headers={"Authorization": f"Bearer {NETBOX_TOKEN}"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
 def _run_nbcli(env, *args, check=True):
     """Run nbcli via the same interpreter used by pytest."""
     cmd = [sys.executable, "-m", "nbcli", *args]
@@ -86,3 +101,39 @@ def test_search_and_filter(nbcli_env):
 
     result = _run_nbcli(nbcli_env, "filter", "site", "IntegrationSite", "--json")
     assert "IntegrationSite" in result.stdout or "integration-site" in result.stdout.lower()
+
+
+def test_create_ip_address_upsert_tags_and_choice_labels(nbcli_env, tmp_path):
+    """Re-running create updates an address and accepts tags/display labels."""
+    create_yml = tmp_path / "address.yml"
+
+    def write(description):
+        create_yml.write_text(
+            f"""tag:
+- name: IntegrationInternal
+  slug: integration-internal
+---
+address:
+- address: 10.30.30.30/25
+  dns_name: integration.example.com
+  description: {description}
+  status: Active
+  role: VIP
+  tags:
+  - IntegrationInternal
+"""
+        )
+
+    write("initial create")
+    _run_nbcli(nbcli_env, "create", str(create_yml))
+
+    write("updated by create")
+    _run_nbcli(nbcli_env, "create", str(create_yml))
+
+    data = _api_get("ipam/ip-addresses/", {"address": "10.30.30.30/25"})
+    assert data["count"] == 1
+    obj = data["results"][0]
+    assert obj["description"] == "updated by create"
+    assert obj["status"]["value"] == "active"
+    assert obj["role"]["value"] == "vip"
+    assert [tag["name"] for tag in obj["tags"]] == ["IntegrationInternal"]

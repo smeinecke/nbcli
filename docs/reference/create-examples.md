@@ -3,7 +3,7 @@
 `nbcli create file.yml` creates or updates objects described by one or more
 YAML documents. Two forms are supported per document key.
 
-## List form — always create
+## List form — upsert by the lookup field
 
 ```yaml
 region:
@@ -16,7 +16,11 @@ region:
   parent: USA   # resolved via dcim.regions (nested 'parent' alias)
 ```
 
-## Upsert form — update if found, create otherwise
+Objects in list form are upserted when they contain their lookup field (`name`
+for regions). If no matching object exists, or the lookup field is absent, the
+object is created.
+
+## Explicit upsert form — update if found, create otherwise
 
 ```yaml
 device:web-1:
