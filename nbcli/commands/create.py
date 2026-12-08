@@ -114,7 +114,8 @@ class Upsert:
                 self.args = NbArgs(self.netbox, action="patch")
             else:
                 self.args = NbArgs(self.netbox, action="post")
-                self.args.update(self.res.lookup, kws)
+                if self.res.lookup not in self.data:
+                    self.args.update(self.res.lookup, kws)
         else:
             lookup_value = self.data.get(self.res.lookup)
             if self._lookup_ready(lookup_value):
@@ -191,7 +192,8 @@ class Upsert:
             if choice.get("value") == value:
                 return value
         for choice in entries:
-            if choice.get("label") or choice.get("display_name") == value:
+            choice_label = choice.get("label") or choice.get("display_name")
+            if choice_label == value:
                 return choice.get("value", value)
 
         folded = value.casefold()

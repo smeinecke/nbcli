@@ -121,6 +121,20 @@ def test_upsert_form_creates_missing():
     ep.create.assert_called_once_with(address="10.0.0.2/24", dns_name="b.example.com")
 
 
+def test_upsert_form_repeated_lookup_field_stays_scalar():
+    """Repeating the lookup field in explicit upsert data must not listify it."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+
+    _upsert(
+        nb,
+        {"address:10.0.0.2/24": {"address": "10.0.0.2/24", "dns_name": "b.example.com"}},
+    )
+
+    ep.create.assert_called_once_with(address="10.0.0.2/24", dns_name="b.example.com")
+
+
 def test_upsert_form_ipv6_lookup_value():
     """IPv6 addresses survive the 'model:lookup' split."""
     nb = _netbox()
@@ -383,6 +397,40 @@ def test_choice_labels_normalize_to_api_values():
     )
 
     ep.create.assert_called_once_with(address="10.30.30.33/25", status="active", role="vip")
+
+
+def test_choice_label_matches_the_correct_entry():
+    """A label must resolve to its own choice, not the first entry in metadata."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.return_value = {
+        "status": [
+            {"value": "active", "label": "Active"},
+            {"value": "deprecated", "label": "Deprecated"},
+        ]
+    }
+
+    _upsert(nb, {"address": [{"address": "10.30.30.38/25", "status": "Deprecated"}]})
+
+    ep.create.assert_called_once_with(address="10.30.30.38/25", status="deprecated")
+
+
+def test_unknown_choice_label_passes_through_with_label_metadata():
+    """An unmatched value must not be rewritten to the first available choice."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.return_value = {
+        "status": [
+            {"value": "active", "label": "Active"},
+            {"value": "deprecated", "label": "Deprecated"},
+        ]
+    }
+
+    _upsert(nb, {"address": [{"address": "10.30.30.39/25", "status": "Bogus"}]})
+
+    ep.create.assert_called_once_with(address="10.30.30.39/25", status="Bogus")
 
 
 def test_choice_mapping_shape_normalizes_to_api_value():
