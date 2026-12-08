@@ -10,6 +10,16 @@ from nbcli import logger, __version__
 from nbcli.core.utils import ResMgr, auto_cast, get_nbcli_dir
 
 
+class NbcliSession(requests.Session):
+    """requests Session honoring explicit nbcli verify configuration."""
+
+    def request(self, method, url, *args, **kwargs):
+        """Keep a configured session verify value ahead of CA bundle env vars."""
+        if kwargs.get("verify") is None and getattr(self, "_nbcli_verify_configured", False):
+            kwargs["verify"] = self.verify
+        return super().request(method, url, *args, **kwargs)
+
+
 class Config:
     """nbcli config Namespace."""
 
@@ -117,9 +127,10 @@ def get_session(init=False):
 
     if hasattr(conf, "requests"):
         reqconf = getattr(conf, "requests")
-        session = requests.Session()
+        session = NbcliSession()
         for key, value in reqconf.items():
             setattr(session, key, value)
+        session._nbcli_verify_configured = "verify" in reqconf
 
         nb.http_session = session
         del conf.requests

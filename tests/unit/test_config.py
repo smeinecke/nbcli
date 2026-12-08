@@ -3,6 +3,7 @@
 import os
 
 import pytest
+import requests
 
 from nbcli.core.config import get_session
 
@@ -70,3 +71,36 @@ def test_non_mapping_config_raises_clear_error(tmp_path, monkeypatch):
     """A scalar/list user_config.yml gets a clear error, not an AttributeError."""
     with pytest.raises(ValueError, match="mapping"):
         _session(tmp_path, monkeypatch, "just a string\n")
+
+
+def _captured_verify(nb, monkeypatch):
+    """Return the verify value requests would pass to its HTTPS adapter."""
+    captured = {}
+
+    class CaptureSend(Exception):
+        pass
+
+    def fake_send(self, request, **kwargs):
+        captured.update(kwargs)
+        raise CaptureSend
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    with pytest.raises(CaptureSend):
+        nb.http_session.get("https://netbox.example")
+    return captured["verify"]
+
+
+def test_configured_verify_false_wins_over_ca_bundle_env(tmp_path, monkeypatch):
+    """requests.verify=false must not be overridden by *_CA_BUNDLE env vars."""
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/does/not/exist.pem")
+    nb = _session(tmp_path, monkeypatch, CONFIG + "requests:\n  verify: false\n")
+
+    assert _captured_verify(nb, monkeypatch) is False
+
+
+def test_unconfigured_verify_still_honors_ca_bundle_env(tmp_path, monkeypatch):
+    """Without explicit requests.verify, CA bundle env vars keep their effect."""
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/env-ca-bundle.pem")
+    nb = _session(tmp_path, monkeypatch, CONFIG + "requests: {}\n")
+
+    assert _captured_verify(nb, monkeypatch) == "/env-ca-bundle.pem"
