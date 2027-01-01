@@ -20,15 +20,28 @@ class NbcliSession(requests.Session):
         return super().request(method, url, *args, **kwargs)
 
 
+def build_http_session(reqconf):
+    """Build a configured NbcliSession from a 'requests' config section."""
+    session = NbcliSession()
+    for key, value in (reqconf or {}).items():
+        setattr(session, key, value)
+    session._nbcli_verify_configured = "verify" in (reqconf or {})
+    return session
+
+
 class Config:
     """nbcli config Namespace."""
 
-    def __init__(self, init=False):
+    def __init__(self, init=False, profile=None):
         """Create Config object.
 
         Args:
             init (bool): Seting True will create a new configuration file.
+            profile (str): Name of the profile section to merge over the base
+                configuration. Falls back to the NBCLI_PROFILE environment
+                variable.
         """
+        self.profile = profile or os.environ.get("NBCLI_PROFILE") or None
         uf = type("tree", (), {})()
 
         uf.dir = get_nbcli_dir()
@@ -94,6 +107,31 @@ class Config:
                 f"user_config must be a YAML mapping, got {type(user_config).__name__}"
             )
 
+        profiles = user_config.pop("profiles", None) or {}
+        if not isinstance(profiles, dict):
+            raise ValueError("'profiles' in user_config.yml must be a mapping")
+        self.profiles = profiles
+
+        if self.profile:
+            if self.profile not in profiles:
+                available = ", ".join(sorted(profiles)) or "(none defined)"
+                raise ValueError(
+                    "Unknown profile '%s' in user_config.yml; available: %s"
+                    % (self.profile, available)
+                )
+            profile_conf = profiles[self.profile]
+            if not isinstance(profile_conf, dict):
+                raise ValueError("Profile '%s' must be a mapping" % self.profile)
+            for key, value in profile_conf.items():
+                if not isinstance(value, dict):
+                    raise ValueError(
+                        "Section '%s' of profile '%s' must be a mapping" % (key, self.profile)
+                    )
+                base = user_config.get(key)
+                merged = dict(base) if isinstance(base, dict) else {}
+                merged.update(value)
+                user_config[key] = merged
+
         for key, value in user_config.items():
             if isinstance(value, (dict, type(None))):
                 setattr(self, key, value or {})
@@ -112,9 +150,9 @@ class Config:
             target[attr.lower()] = auto_cast(os.environ[envkey])
 
 
-def get_session(init=False):
+def get_session(init=False, profile=None):
     """Create and return pynetbox api object."""
-    conf = Config(init=init)
+    conf = Config(init=init, profile=profile)
     delattr(conf, "user_files")
 
     if init:
@@ -137,13 +175,7 @@ def get_session(init=False):
     del conf.pynetbox
 
     if hasattr(conf, "requests"):
-        reqconf = conf.requests
-        session = NbcliSession()
-        for key, value in reqconf.items():
-            setattr(session, key, value)
-        session._nbcli_verify_configured = "verify" in reqconf
-
-        nb.http_session = session
+        nb.http_session = build_http_session(conf.requests)
         del conf.requests
 
     if nb.http_session.verify is False:

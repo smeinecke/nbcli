@@ -25,6 +25,11 @@ class CLI:
             epilog=dedent(epilog),
             formatter_class=RawTextHelpFormatter,
         )
+        self.parser.add_argument(
+            "--profile",
+            metavar="NAME",
+            help="Use the named profile from user_config.yml (or NBCLI_PROFILE).",
+        )
         self.parser.set_defaults(func=None)
 
         if sys.argv[1:2] != ["init"]:

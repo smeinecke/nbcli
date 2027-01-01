@@ -19,6 +19,7 @@ nav:
     - ipblocks: commands/ipblocks.md
     - ipclaim: commands/ipclaim.md
     - prefixclaim: commands/prefixclaim.md
+    - doctor: commands/doctor.md
     - shell: commands/shell.md
   - Extend:
     - Views: extend/views.md

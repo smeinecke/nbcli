@@ -22,6 +22,11 @@ nbcli:
   # Read commands and --dry-run still work.
   read_only: false
 
+  # Always require interactive confirmation for filter mutations, even when
+  # '-y' is passed. In non-interactive mode such mutations always fail.
+  # Does not apply to create/ipclaim/prefixclaim (use --dry-run there).
+  require_confirmation: false
+
   # Cache OpenAPI/OPTIONS schema metadata under <nbcli_dir>/cache.
   schema_cache: true
 
@@ -57,5 +62,21 @@ nbcli:
   #   netbox_dns - https://github.com/sys4/netbox-plugin-dns
 #  plugins:
 #    - netbox_dns
+
+# Named profiles for switching between NetBox instances. Select with
+# '--profile NAME' or NBCLI_PROFILE. Profile keys merge over the same keys
+# in the base sections above; NBCLI_<SECTION>_<ATTR> env vars win over both.
+#profiles:
+#  lab:
+#    pynetbox:
+#      url: http://lab.example.com
+#      token: lab-token
+#  prod:
+#    pynetbox:
+#      url: https://netbox.example.com
+#      token: prod-token
+#    nbcli:
+#      read_only: true
+#      require_confirmation: true
 
 user:

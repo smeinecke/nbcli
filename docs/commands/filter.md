@@ -295,7 +295,10 @@ Note that mutations act on the *limited* result set - the default
 `--non-interactive` (or `nbcli.non_interactive` in the config) never prompts:
 mutations without `-y` fail with `confirmation_required`, exit `2`. Set
 `nbcli.read_only: true` to reject all writes (`read_only`, exit `5`); reads
-and `--dry-run` keep working.
+and `--dry-run` keep working. With `nbcli.require_confirmation: true` the
+confirmation prompt is mandatory even when `-y` is passed (and in
+non-interactive mode mutations always fail) - useful for production profiles.
+It does not apply to `create`/`ipclaim`/`prefixclaim`, which never prompt.
 
 ## Detail Endpoint
 

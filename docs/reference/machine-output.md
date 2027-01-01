@@ -120,4 +120,10 @@ shape without writing anything:
 }
 ```
 
+`nbcli doctor --json` reports preflight results instead of mutation or read
+data: `data.checks` is a list of `{name, status, detail}` entries with
+`status` one of `pass`/`warn`/`fail`/`skip`, plus `profile`,
+`available_profiles`, `url`, and `netbox_version`. Any `fail` check makes the
+envelope `ok: false` with kind `doctor_failed`.
+
 See [Exit Codes](exit-codes.md) for the meaning of `exit_code`.

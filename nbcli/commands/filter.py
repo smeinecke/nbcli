@@ -43,6 +43,7 @@ class Filter:
         max_objects=None,
         expect_count=None,
         allow_all=False,
+        require_confirmation=False,
     ):
         """Initialize Filter object."""
         self.model = app_model_by_loc(netbox, model)
@@ -67,6 +68,7 @@ class Filter:
         self.max_objects = max_objects
         self.expect_count = expect_count
         self.allow_all = bool(allow_all)
+        self.require_confirmation = bool(require_confirmation)
         self._has_narrowing = bool(args)
 
         nba = self._proc_filter_args(netbox, model, args or [], list_all, count)
@@ -273,12 +275,15 @@ class Filter:
 
     def _confirm(self, prompt):
         """Return whether the action is confirmed, applying prompt policy."""
-        if self.yes:
+        if self.yes and not self.require_confirmation:
             return True
         if self.non_interactive:
+            if self.require_confirmation:
+                hint = "this instance requires interactive confirmation."
+            else:
+                hint = "re-run with '-y'/'--yes'."
             self._fail(
-                "Aborting! Confirmation required in non-interactive mode"
-                " - re-run with '-y'/'--yes'.",
+                "Aborting! Confirmation required in non-interactive mode - " + hint,
                 kind="confirmation_required",
                 exit_code=EXIT_INVALID_INPUT,
             )
@@ -633,6 +638,7 @@ class FilterSubCommand(BaseSubCommand):
             max_objects=self.args.max_objects,
             expect_count=self.args.expect_count,
             allow_all=self.args.allow_all,
+            require_confirmation=self._conf_bool("require_confirmation"),
         )
 
         if getattr(nbfilter, "action_failed", False):

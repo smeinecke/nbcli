@@ -12,3 +12,4 @@ from nbcli.commands.shell import ShellSubCommand
 from nbcli.commands.ipblocks import IpBlocksSubCommand
 from nbcli.commands.ipclaim import IpClaimSubCommand
 from nbcli.commands.prefixclaim import PrefixClaimSubCommand
+from nbcli.commands.doctor import DoctorSubCommand

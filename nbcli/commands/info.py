@@ -114,6 +114,7 @@ class InfoSubCommand(BaseSubCommand):
             "nbcli_version": nbcli_version,
             "netbox_version": self.netbox.version,
             "pynetbox_version": pynb_version,
+            "profile": getattr(self.netbox.nbcli.conf, "profile", None),
         }
         if self.args.detailed:
             data["nbcli_dir"] = str(get_nbcli_dir())

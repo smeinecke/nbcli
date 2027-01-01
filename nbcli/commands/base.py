@@ -52,6 +52,13 @@ def get_common_parser():
         help="Never prompt; commands needing confirmation fail instead.",
     )
 
+    common_parser.add_argument(
+        "--profile",
+        metavar="NAME",
+        default=argparse.SUPPRESS,
+        help="Use the named profile from user_config.yml (or NBCLI_PROFILE).",
+    )
+
     return common_parser
 
 
@@ -151,7 +158,7 @@ class BaseSubCommand:
         nbcli_logger = logging.getLogger("nbcli")
         nbcli_logger.addHandler(capture)
         try:
-            self.netbox = get_session()
+            self.netbox = self.create_session()
             if self.view_options:
                 sep = decode_delim(self.args.delim)
                 nbopts = dict(
@@ -325,6 +332,13 @@ class BaseSubCommand:
                 kind="read_only",
                 exit_code=EXIT_CONFLICT,
             )
+
+    def create_session(self):
+        """Return the NetBox session for this command; None to skip session setup."""
+        profile = getattr(self.args, "profile", None)
+        if profile:
+            return get_session(profile=profile)
+        return get_session()
 
     def setup(self):
         """Define additional parser options for sub command."""

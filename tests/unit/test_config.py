@@ -135,3 +135,97 @@ def test_obsolete_private_key_settings_are_not_passed_to_pynetbox(tmp_path, monk
 
     assert "private_key" not in create_api.call_args.kwargs
     assert "private_key_file" not in create_api.call_args.kwargs
+
+
+PROFILES_CONFIG = """pynetbox:
+  url: http://localhost:8080
+  token: base-token
+nbcli:
+  filter_limit: 50
+  plugins:
+    - netbox_dns
+profiles:
+  lab:
+    pynetbox:
+      url: http://lab.example.com
+      token: lab-token
+  prod:
+    pynetbox:
+      url: https://prod.example.com
+    nbcli:
+      read_only: true
+      require_confirmation: true
+"""
+
+
+def test_profile_merges_key_by_key(tmp_path, monkeypatch):
+    """Profile keys override base keys; missing keys inherit from base."""
+    _prepare(tmp_path, monkeypatch, PROFILES_CONFIG)
+    nb = get_session(profile="prod")
+    assert nb.base_url == "https://prod.example.com/api"
+    assert nb.nbcli.conf.profile == "prod"
+    assert nb.nbcli.conf.nbcli["read_only"] is True
+    assert nb.nbcli.conf.nbcli["filter_limit"] == 50
+
+
+def test_profile_inherits_missing_keys(tmp_path, monkeypatch):
+    """A profile without its own token inherits the base token."""
+    _prepare(tmp_path, monkeypatch, PROFILES_CONFIG)
+    conf = Config(profile="prod")
+    assert conf.pynetbox["token"] == "base-token"
+
+
+def test_profile_env_var_selection(tmp_path, monkeypatch):
+    """NBCLI_PROFILE selects the profile when no explicit profile is given."""
+    _prepare(tmp_path, monkeypatch, PROFILES_CONFIG)
+    monkeypatch.setenv("NBCLI_PROFILE", "lab")
+    conf = Config()
+    assert conf.profile == "lab"
+    assert conf.pynetbox["url"] == "http://lab.example.com"
+
+
+def test_explicit_profile_beats_env_var(tmp_path, monkeypatch):
+    """An explicit profile argument wins over NBCLI_PROFILE."""
+    _prepare(tmp_path, monkeypatch, PROFILES_CONFIG)
+    monkeypatch.setenv("NBCLI_PROFILE", "lab")
+    conf = Config(profile="prod")
+    assert conf.profile == "prod"
+
+
+def test_env_override_beats_profile_value(tmp_path, monkeypatch):
+    """NBCLI_<SECTION>_<ATTR> env vars win over profile values."""
+    _prepare(tmp_path, monkeypatch, PROFILES_CONFIG)
+    monkeypatch.setenv("NBCLI_PYNETBOX_URL", "http://env.example.com")
+    conf = Config(profile="prod")
+    assert conf.pynetbox["url"] == "http://env.example.com"
+
+
+def test_unknown_profile_error_lists_available(tmp_path, monkeypatch):
+    """Selecting an undefined profile fails with the available names."""
+    _prepare(tmp_path, monkeypatch, PROFILES_CONFIG)
+    with pytest.raises(ValueError, match="lab"):
+        Config(profile="nope")
+
+
+def test_non_mapping_profiles_rejected(tmp_path, monkeypatch):
+    """A scalar 'profiles' key is invalid input."""
+    _prepare(tmp_path, monkeypatch, "pynetbox:\n  url: http://x\nprofiles: nope\n")
+    with pytest.raises(ValueError, match="profiles"):
+        Config()
+
+
+def test_non_mapping_profile_section_rejected(tmp_path, monkeypatch):
+    """A scalar profile section is invalid input."""
+    config = "pynetbox:\n  url: http://x\nprofiles:\n  prod: nope\n"
+    _prepare(tmp_path, monkeypatch, config)
+    with pytest.raises(ValueError, match="prod"):
+        Config(profile="prod")
+
+
+def test_no_profile_backward_compatible(tmp_path, monkeypatch):
+    """Without profiles nothing changes: profile is None, sections as before."""
+    _prepare(tmp_path, monkeypatch, CONFIG)
+    conf = Config()
+    assert conf.profile is None
+    assert conf.profiles == {}
+    assert conf.pynetbox["url"] == "http://localhost:8080"

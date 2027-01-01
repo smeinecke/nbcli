@@ -108,8 +108,6 @@ def test_update_yes_skips_prompt():
     assert "Updated!" in f.result
 
 
-
-
 def test_update_choice_labels_normalize_to_api_values():
     """Display labels round-trip through '--ud' just as they do through create."""
     nb = _netbox()
@@ -153,8 +151,6 @@ def test_update_aborts_when_an_update_reference_cannot_resolve():
 
     obj.update.assert_not_called()
     assert "Aborting" in f.result
-
-
 
 
 def test_update_aborts_when_an_update_reference_is_ambiguous():
@@ -206,8 +202,6 @@ def test_update_aborts_on_positional_update_argument():
     assert "Aborting" in f.result
 
 
-
-
 def test_disable_limit_does_not_require_count_query():
     """'--dl' must not fail on an unnecessary supplementary count query."""
     nb = _netbox()
@@ -219,8 +213,6 @@ def test_disable_limit_does_not_require_count_query():
 
     ep.count.assert_not_called()
     assert f.result == []
-
-
 
 
 def test_count_failure_still_returns_limited_filter_results():
@@ -314,8 +306,6 @@ def test_detail_endpoint_iterable_result_is_expanded():
     assert f.result == [{"address": "10.0.0.1/24"}, {"address": "10.0.0.2/24"}]
 
 
-
-
 def test_detail_endpoint_aborts_on_positional_argument():
     """Positional detail-endpoint input is meaningless and must not be ignored."""
     nb = _netbox()
@@ -374,9 +364,7 @@ def test_repeated_sort_options_accumulate_fields():
     subparsers = parser.add_subparsers()
     FilterSubCommand(subparsers)
 
-    args = parser.parse_args(
-        ["filter", "device", "--sort", "name", "rack", "--sort=-address"]
-    )
+    args = parser.parse_args(["filter", "device", "--sort", "name", "rack", "--sort=-address"])
 
     assert args.sort == ["name", "rack", "-address"]
 
@@ -579,9 +567,7 @@ def test_filter_command_no_validate_disables_schema_check(monkeypatch):
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers()
     command = FilterSubCommand(subparsers)
-    command.args = parser.parse_args(
-        ["filter", "device", "site_id=1", "--no-validate"]
-    )
+    command.args = parser.parse_args(["filter", "device", "site_id=1", "--no-validate"])
     command.netbox = _netbox()
     command.logger = logging.getLogger("nbcli.test")
     command.nbprint = lambda result, cols=None: None
@@ -942,9 +928,7 @@ def test_filter_command_read_only_allows_dry_run(monkeypatch, capsys):
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers()
     command = FilterSubCommand(subparsers)
-    args = parser.parse_args(
-        ["filter", "address", "10.0.0.1", "-D", "--dry-run", "--json"]
-    )
+    args = parser.parse_args(["filter", "address", "10.0.0.1", "-D", "--dry-run", "--json"])
     netbox = _netbox()
     netbox.nbcli.conf.nbcli = {"read_only": True}
     netbox.ipam.ip_addresses.count.return_value = 1
@@ -1035,3 +1019,71 @@ def test_delete_empty_result_still_requires_allow_all():
     assert f.action_failed is True
     assert f.failure_kind == "guard_failed"
     assert "allow-all" in f.failure_message
+
+
+def test_require_confirmation_ignores_yes():
+    """require_confirmation forces the prompt even when -y is passed."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    with patch("builtins.input", return_value="yes") as mock_input:
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+            yes=True,
+            require_confirmation=True,
+        )
+
+    assert mock_input.called
+    assert f.action_failed is False
+    assert f.operations.summary["deleted"] == 1
+
+
+def test_require_confirmation_non_interactive_still_fails():
+    """require_confirmation + non-interactive fails even with -y."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    with patch("builtins.input", side_effect=AssertionError("prompt must not run")):
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+            yes=True,
+            non_interactive=True,
+            require_confirmation=True,
+        )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "confirmation_required"
+    assert "interactive confirmation" in f.failure_message
+
+
+def test_require_confirmation_abort_on_wrong_answer():
+    """Typing anything but yes aborts under require_confirmation."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    with patch("builtins.input", return_value="no"):
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+            yes=True,
+            require_confirmation=True,
+        )
+
+    assert f.action_failed is True

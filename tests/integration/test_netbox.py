@@ -427,3 +427,121 @@ def test_read_only_blocks_writes(nbcli_env):
 
     # cleanup for other tests
     _run_nbcli(nbcli_env, "filter", "site", "name=DryRunFilterSite", "-D", "-y")
+
+
+PROFILE_CONFIG = """pynetbox:
+  url: http://localhost:8080
+  token: {token}
+nbcli:
+  filter_limit: 50
+profiles:
+  lab:
+    pynetbox:
+      url: http://localhost:8080
+  prod:
+    pynetbox:
+      url: http://localhost:8080
+    nbcli:
+      read_only: true
+  confirm:
+    pynetbox:
+      url: http://localhost:8080
+    nbcli:
+      require_confirmation: true
+"""
+
+
+def _write_profile_config(env):
+    """Replace the initialized user_config with a profile-enabled one."""
+    from pathlib import Path
+
+    config = Path(env["NBCLI_DIR"]) / "user_config.yml"
+    config.write_text(PROFILE_CONFIG.format(token=NETBOX_TOKEN))
+    # the env token override would defeat profile isolation - drop it
+    env.pop("NBCLI_PYNETBOX_TOKEN", None)
+    return env
+
+
+def test_doctor_json_all_pass(nbcli_env):
+    """doctor --json exits 0 with passing core checks against live NetBox."""
+    result = _run_nbcli(nbcli_env, "doctor", "--json")
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    statuses = {c["name"]: c["status"] for c in payload["data"]["checks"]}
+    for name in ("config_file", "profile", "pynetbox_config", "reachability",
+                 "authentication", "netbox_version", "write_permission"):
+        assert statuses[name] == "pass", name
+    assert payload["data"]["netbox_version"] is not None
+
+
+def test_doctor_bad_token_exits_3(nbcli_env):
+    """doctor with a rejected token exits 3."""
+    env = dict(nbcli_env)
+    env["NBCLI_PYNETBOX_TOKEN"] = "nbt_bad.deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    result = _run_nbcli(env, "doctor", "--json", check=False)
+    assert result.returncode == 3
+    payload = json.loads(result.stdout)
+    statuses = {c["name"]: c["status"] for c in payload["data"]["checks"]}
+    assert statuses["authentication"] == "fail"
+
+
+def test_doctor_unreachable_exits_1(nbcli_env):
+    """doctor against a closed port exits 1."""
+    env = dict(nbcli_env)
+    env["NBCLI_PYNETBOX_URL"] = "http://localhost:9999"
+    result = _run_nbcli(env, "doctor", "--json", check=False)
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    statuses = {c["name"]: c["status"] for c in payload["data"]["checks"]}
+    assert statuses["reachability"] == "fail"
+
+
+def test_profile_read_only_blocks_writes(nbcli_env):
+    """--profile prod (read_only) blocks writes while lab can write."""
+    env = _write_profile_config(dict(nbcli_env))
+
+    existing = _api_get("dcim/sites/", {"slug": "profile-test-site"})
+    if existing["count"] == 0:
+        _api_post("dcim/sites/", {"name": "Profile Test", "slug": "profile-test-site",
+                                  "status": "active"})
+
+    # prod is read_only: mutation rejected with exit 5
+    prod = _run_nbcli(
+        env, "--profile", "prod", "filter", "site", "slug=profile-test-site",
+        "--ud", "description=x", "-y", check=False,
+    )
+    assert prod.returncode == 5
+    assert "read_only" in prod.stderr or "read_only" in prod.stdout
+
+    # lab can write
+    description = "lab-write-%s" % time.time_ns()
+    lab = _run_nbcli(
+        env, "--profile", "lab", "filter", "site", "slug=profile-test-site",
+        "--ud", "description=%s" % description, "-y", "--json",
+    )
+    assert json.loads(lab.stdout)["data"]["summary"]["updated"] == 1
+
+    # no profile uses the base config (also writable here)
+    base = _run_nbcli(env, "filter", "site", "slug=profile-test-site",
+                      "--ud", "description=%s" % description, "-y", check=False)
+    assert base.returncode == 0
+
+
+def test_profile_require_confirmation_blocks_scripted_yes(nbcli_env):
+    """A require_confirmation profile ignores -y; without a tty the mutation aborts."""
+    env = _write_profile_config(dict(nbcli_env))
+
+    existing = _api_get("dcim/sites/", {"slug": "profile-test-site"})
+    if existing["count"] == 0:
+        _api_post("dcim/sites/", {"name": "Profile Test", "slug": "profile-test-site",
+                                  "status": "active"})
+    site_id = existing["results"][0]["id"] if existing["count"] else _api_get(
+        "dcim/sites/", {"slug": "profile-test-site"})["results"][0]["id"]
+
+    result = _run_nbcli(
+        env, "--profile", "confirm", "filter", "site", "slug=profile-test-site",
+        "--ud", "description=must-not-apply", "-y", check=False,
+    )
+    assert result.returncode != 0
+    site = _api_get("dcim/sites/", {"slug": "profile-test-site"})["results"][0]
+    assert site["description"] != "must-not-apply"
