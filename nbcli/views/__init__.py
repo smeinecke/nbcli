@@ -6,6 +6,7 @@ from nbcli.views.circuits import CircuitsProvidersView
 from nbcli.views.circuits import CircuitsCircuitTypesView
 from nbcli.views.circuits import CircuitsCircuitsView
 
+from nbcli.views.dcim import DcimDeviceTypesView
 from nbcli.views.dcim import DcimDevicesView
 from nbcli.views.dcim import DcimInterfacesView
 from nbcli.views.dcim import DcimRacksView

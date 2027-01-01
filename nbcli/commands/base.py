@@ -11,6 +11,24 @@ from nbcli.core.config import get_session
 from nbcli.views.tools import nbprint
 
 
+def decode_delim(sep):
+    """Decode delimiter escape sequences, keeping malformed escapes literal."""
+    if sep is not None and sep.isascii():
+        try:
+            return sep.encode().decode("unicode_escape")
+        except UnicodeDecodeError:
+            return sep
+    return sep
+
+
+class ExtendAction(argparse.Action):
+    """Argparse action extending values across repeated options."""
+
+    def __call__(self, parser, namespace, values, _option_string=None):
+        current = getattr(namespace, self.dest, None) or []
+        setattr(namespace, self.dest, current + list(values))
+
+
 def get_common_parser():
     """Create parser for handling verbose options."""
     common_parser = argparse.ArgumentParser(add_help=False)
@@ -38,7 +56,8 @@ def get_view_parser():
 
     view_parser.add_argument(
         "--cols",
-        nargs="*",
+        nargs="+",
+        action=ExtendAction,
         help="Custom columns for table output. Also limits the fields "
         "of each object in --json output.",
     )
@@ -46,6 +65,7 @@ def get_view_parser():
     view_parser.add_argument(
         "--sort",
         nargs="+",
+        action=ExtendAction,
         metavar="FIELD",
         help="Sort results by attribute path(s) (e.g. 'address', 'vlan.vid'). "
         "IP addresses sort numerically; prefix FIELD with '-' for descending "
@@ -114,9 +134,7 @@ class BaseSubCommand:
         try:
             self.netbox = get_session()
             if self.view_options:
-                sep = self.args.delim
-                if sep is not None and sep.isascii():
-                    sep = sep.encode().decode("unicode_escape")
+                sep = decode_delim(self.args.delim)
                 nbopts = dict(
                     json_view=self.args.json,
                     detail_view=self.args.detail,
@@ -149,7 +167,7 @@ class BaseSubCommand:
             sys.exit(1)
         except KeyboardInterrupt:
             self.logger.warning("Interrupted by user.")
-            sys.exit(0)
+            sys.exit(130)
 
     def _set_log_level_(self):
         """Set the loglevel based on the arguments passed."""
@@ -167,6 +185,11 @@ class BaseSubCommand:
 
         self.logger.parent.setLevel(level)
         self.logger.root.setLevel(level)
+
+    def fail(self, message, *args):
+        """Log a fatal command error and exit unsuccessfully."""
+        self.logger.critical(message, *args)
+        raise SystemExit(1)
 
     def setup(self):
         """Define additional parser options for sub command."""

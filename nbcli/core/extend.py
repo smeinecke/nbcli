@@ -27,14 +27,15 @@ def load_extensions():
     prev_dont_write_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
 
-    for ext in extensions:
-        try:
-            importlib.import_module(ext)
-            logger.info("%s loaded.", ext)
-        except Exception as e:
-            logger.error("Error loading %s!", ext)
-            logger.error("%s: %s", type(e).__name__, str(e))
-            if 0 < logger.level <= 10:
-                raise e
-
-    sys.dont_write_bytecode = prev_dont_write_bytecode
+    try:
+        for ext in extensions:
+            try:
+                importlib.import_module(ext)
+                logger.info("%s loaded.", ext)
+            except Exception as e:
+                logger.error("Error loading %s!", ext)
+                logger.error("%s: %s", type(e).__name__, str(e))
+                if 0 < logger.level <= 10:
+                    raise
+    finally:
+        sys.dont_write_bytecode = prev_dont_write_bytecode

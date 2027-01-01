@@ -5,6 +5,8 @@ import ipaddress
 import logging
 from unittest.mock import MagicMock
 
+import pytest
+
 from nbcli.commands.ipblocks import IpBlocksSubCommand
 from nbcli.commands.ipclaim import IpClaimSubCommand
 
@@ -44,6 +46,20 @@ def test_ipblocks_pick_output(capsys):
 
     out = capsys.readouterr().out
     assert out == "192.168.1.2\n192.168.1.3\n"
+
+
+@pytest.mark.parametrize("option", ["--ongoing", "--pick", "--limit"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_ipblocks_count_options_must_be_positive(option, value):
+    """Count-valued ipblocks options reject zero and negative values."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    IpBlocksSubCommand(subparsers)
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["ipblocks", "192.168.1.0/24", option, value])
+
+    assert excinfo.value.code == 2
 
 
 def test_ipclaim_parser_options():
@@ -118,8 +134,10 @@ def test_ipclaim_rejects_used_address(caplog):
     command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([used])]
 
     with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
-        command.run()
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
 
+    assert excinfo.value.code == 1
     command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "already in use" in caplog.text
 
@@ -133,8 +151,10 @@ def test_ipclaim_rejects_address_outside_prefix(caplog):
     command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([])]
 
     with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
-        command.run()
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
 
+    assert excinfo.value.code == 1
     command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "not in prefix" in caplog.text
 
@@ -148,8 +168,10 @@ def test_ipclaim_rejects_claimed_fqdn(caplog):
     command.netbox.ipam.ip_addresses.filter.return_value = iter([existing])
 
     with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
-        command.run()
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
 
+    assert excinfo.value.code == 1
     command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "already claimed" in caplog.text
 
@@ -164,8 +186,10 @@ def test_ipclaim_network_addresses_not_usable(caplog):
         command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([])]
 
         with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
-            command.run()
+            with pytest.raises(SystemExit) as excinfo:
+                command.run()
 
+        assert excinfo.value.code == 1
         command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "not a usable host" in caplog.text
 
@@ -191,3 +215,104 @@ def test_ipclaim_slash31_all_addresses_usable():
             status="active",
             description="",
         )
+
+
+def test_ipclaim_ipv6_last_address_is_usable():
+    """The last address of an IPv6 network is usable - IPv6 has no broadcast."""
+    command = _command(
+        IpClaimSubCommand,
+        ["2001:db8::/126", "v6.example.com", "--address", "2001:db8::3"],
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [MagicMock(id=1)]
+    command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([])]
+    result = MagicMock()
+    result.id = 1
+    result.address = "2001:db8::3/126"
+    command.netbox.ipam.ip_addresses.create.return_value = result
+
+    command.run()
+
+    command.netbox.ipam.ip_addresses.create.assert_called_once_with(
+        address="2001:db8::3/126",
+        dns_name="v6.example.com",
+        status="active",
+        description="",
+    )
+
+
+def test_ipblocks_invalid_prefix_exits_nonzero():
+    """Invalid ipblocks input is a command failure, not a successful empty run."""
+    command = _command(IpBlocksSubCommand, ["not-a-prefix"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        command.run()
+
+    assert excinfo.value.code == 1
+
+
+def test_ipclaim_invalid_prefix_exits_nonzero():
+    """Invalid ipclaim input is a command failure, not a successful empty run."""
+    command = _command(IpClaimSubCommand, ["not-a-prefix", "host.example.com"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        command.run()
+
+    assert excinfo.value.code == 1
+
+
+def test_ipblocks_missing_prefix_exits_nonzero():
+    """A missing authoritative prefix is a command failure, not empty success."""
+    command = _command(IpBlocksSubCommand, ["192.0.2.0/24"])
+    command.netbox.ipam.prefixes.filter.return_value = []
+
+    with pytest.raises(SystemExit) as excinfo:
+        command.run()
+
+    assert excinfo.value.code == 1
+
+
+def test_ipblocks_pick_without_suitable_block_exits_nonzero(monkeypatch):
+    """--pick is imperative; failure to pick must not look like success."""
+    command = _command(IpBlocksSubCommand, ["192.168.1.0/29", "--pick", "4"])
+    command.netbox.ipam.prefixes.filter.return_value = [MagicMock(id=1)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([])
+    monkeypatch.setattr("nbcli.commands.ipblocks.find_free_blocks", lambda hosts, used: [])
+
+    with pytest.raises(SystemExit) as excinfo:
+        command.run()
+
+    assert excinfo.value.code == 1
+
+
+def test_ipclaim_assigns_prefix_vrf_to_claimed_address():
+    """Claiming from a VRF prefix must create the address in that VRF."""
+    command = _command(IpClaimSubCommand, ["192.168.1.0/24", "vrf-host.example.com"])
+    vrf = MagicMock(id=7)
+    prefix = MagicMock(id=1)
+    prefix.vrf = vrf
+    command.netbox.ipam.prefixes.filter.return_value = [prefix]
+    command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([])]
+    result = MagicMock()
+    result.address = "192.168.1.1/24"
+    command.netbox.ipam.ip_addresses.create.return_value = result
+    command.netbox.plugins.netbox_dns.records.filter.return_value = iter([MagicMock()])
+
+    command.run()
+
+    assert command.netbox.ipam.ip_addresses.create.call_args.kwargs["vrf"] == 7
+
+
+def test_used_addresses_are_scoped_to_prefix_vrf():
+    """Occupancy checks must not mix global and VRF address namespaces."""
+    from nbcli.core.ipam import used_address_ints
+
+    netbox = MagicMock()
+    vrf = MagicMock(id=7)
+    netbox.ipam.ip_addresses.filter.return_value = iter([])
+
+    used_address_ints(netbox, ipaddress.ip_network("192.168.1.0/24"), vrf=vrf)
+    assert netbox.ipam.ip_addresses.filter.call_args.kwargs["vrf_id"] == 7
+
+    netbox.ipam.ip_addresses.filter.reset_mock()
+    used_address_ints(netbox, ipaddress.ip_network("192.168.1.0/24"), vrf=None)
+    assert netbox.ipam.ip_addresses.filter.call_args.kwargs["vrf_id"] == "null"

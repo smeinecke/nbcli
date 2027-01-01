@@ -53,8 +53,9 @@ class Config:
             if udir.exists() and not udir.is_dir():
                 logger.critical("%s exists, but is not a directory", str(udir.absolute()))
                 raise FileExistsError(str(udir.absolute()))
-            else:
-                udir.mkdir(parents=True, exist_ok=True)
+            if not udir.exists():
+                udir.mkdir(parents=True)
+                udir.chmod(0o700)
 
         # Create user files
         filelist = [
@@ -67,6 +68,8 @@ class Config:
                 logger.info("%s already exists. Skipping.", str(ufile))
             else:
                 ufile.touch()
+                if ufile == self.user_files.user_config:
+                    ufile.chmod(0o600)
                 default = ufile.name + ".default"
                 logger.debug(default)
                 with open(str(ufile), "w") as fh:
@@ -122,11 +125,19 @@ def get_session(init=False):
         raise ValueError("No 'url' set in the 'pynetbox' section of user_config.yml")
     del conf.pynetbox["url"]
 
+    for legacy_key in ("private_key", "private_key_file"):
+        if legacy_key in conf.pynetbox:
+            logger.warning(
+                "Ignoring unsupported pynetbox setting '%s' (removed in pynetbox 7.0.1).",
+                legacy_key,
+            )
+            conf.pynetbox.pop(legacy_key)
+
     nb = pynetbox.api(url, **conf.pynetbox)
     del conf.pynetbox
 
     if hasattr(conf, "requests"):
-        reqconf = getattr(conf, "requests")
+        reqconf = conf.requests
         session = NbcliSession()
         for key, value in reqconf.items():
             setattr(session, key, value)

@@ -5,7 +5,7 @@ import json
 
 from pynetbox.core.query import RequestError
 from nbcli.commands.base import BaseSubCommand
-from nbcli.core.ipam import free_hosts, resolve_prefix, used_address_ints
+from nbcli.core.ipam import free_hosts, is_usable_host, object_id, resolve_prefix, used_address_ints
 
 
 class IpClaimSubCommand(BaseSubCommand):
@@ -63,63 +63,48 @@ class IpClaimSubCommand(BaseSubCommand):
         try:
             network = ipaddress.ip_network(self.args.prefix, strict=False)
         except ValueError as exc:
-            self.logger.critical("Invalid prefix: %s", exc)
-            return
+            self.fail("Invalid prefix: %s", exc)
 
         try:
             nb_prefix = resolve_prefix(self.netbox, network)
-        except RequestError as exc:
-            self.logger.critical("Error querying NetBox for prefix %s: %s", network, exc)
-            return
+        except (RequestError, ValueError) as exc:
+            self.fail("Error querying NetBox for prefix %s: %s", network, exc)
 
         if nb_prefix is None:
-            self.logger.critical("Prefix %s not found in NetBox", network)
-            return
+            self.fail("Prefix %s not found in NetBox", network)
+
+        vrf_id = object_id(getattr(nb_prefix, "vrf", None))
 
         try:
             existing = list(
                 self.netbox.ipam.ip_addresses.filter(parent=str(network), dns_name=self.args.fqdn)
             )
         except RequestError as exc:
-            self.logger.critical("Error querying addresses in %s: %s", network, exc)
-            return
+            self.fail("Error querying addresses in %s: %s", network, exc)
 
         if existing:
-            self.logger.critical(
-                "FQDN %s already claimed by %s", self.args.fqdn, existing[0].address
-            )
-            return
+            self.fail("FQDN %s already claimed by %s", self.args.fqdn, existing[0].address)
 
         try:
-            used = used_address_ints(self.netbox, network)
+            used = used_address_ints(self.netbox, network, vrf=getattr(nb_prefix, "vrf", None))
         except RequestError as exc:
-            self.logger.critical("Error querying addresses in %s: %s", network, exc)
-            return
+            self.fail("Error querying addresses in %s: %s", network, exc)
 
         if self.args.address:
             try:
                 pick = ipaddress.ip_interface(self.args.address).ip
             except ValueError as exc:
-                self.logger.critical("Invalid address: %s", exc)
-                return
+                self.fail("Invalid address: %s", exc)
             if pick not in network:
-                self.logger.critical("Address %s not in prefix %s", pick, network)
-                return
-            # /31 links and /32 host routes have no unusable network/broadcast
-            if network.num_addresses > 2 and pick in (
-                network.network_address,
-                network.broadcast_address,
-            ):
-                self.logger.critical("Address %s is not a usable host in %s", pick, network)
-                return
+                self.fail("Address %s not in prefix %s", pick, network)
+            if not is_usable_host(network, pick):
+                self.fail("Address %s is not a usable host in %s", pick, network)
             if int(pick) in used:
-                self.logger.critical("Address %s already in use", pick)
-                return
+                self.fail("Address %s already in use", pick)
         else:
             pick = next(free_hosts(network, used), None)
             if pick is None:
-                self.logger.critical("No free addresses in %s", network)
-                return
+                self.fail("No free addresses in %s", network)
 
         cidr = "{}/{}".format(pick, network.prefixlen)
         data = {
@@ -128,12 +113,13 @@ class IpClaimSubCommand(BaseSubCommand):
             "status": self.args.status,
             "description": self.args.description,
         }
+        if vrf_id is not None:
+            data["vrf"] = vrf_id
 
         try:
             result = self.netbox.ipam.ip_addresses.create(**data)
         except RequestError as exc:
-            self.logger.critical("Error creating address %s: %s", cidr, exc)
-            return
+            self.fail("Error creating address %s: %s", cidr, exc)
 
         self.logger.info("Claimed %s for %s", cidr, self.args.fqdn)
         self._check_dns_record()

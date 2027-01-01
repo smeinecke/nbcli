@@ -6,13 +6,29 @@ import ipaddress
 def resolve_prefix(netbox, network):
     """Return the NetBox prefix object matching network, or None."""
     prefixes = list(netbox.ipam.prefixes.filter(prefix=str(network)))
+    if len(prefixes) > 1:
+        raise ValueError(
+            "Multiple prefixes named %s exist in NetBox (for example in different VRFs)" % network
+        )
     return prefixes[0] if prefixes else None
 
 
-def used_address_ints(netbox, network):
-    """Return the set of used addresses (as ints) within an ip_network."""
+def object_id(value):
+    """Return the integer id of a nested NetBox object, if one is present."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    ident = getattr(value, "id", None)
+    if isinstance(ident, int) and not isinstance(ident, bool):
+        return ident
+    return None
+
+
+def used_address_ints(netbox, network, vrf=None):
+    """Return the set of used addresses (as ints) within an ip_network/VRF."""
     used = set()
-    for addr in netbox.ipam.ip_addresses.filter(parent=str(network)):
+    vrf_id = object_id(vrf)
+    filters = {"parent": str(network), "vrf_id": vrf_id if vrf_id is not None else "null"}
+    for addr in netbox.ipam.ip_addresses.filter(**filters):
         try:
             used.add(int(ipaddress.ip_address(str(addr.address).split("/")[0])))
         except (ValueError, AttributeError):
@@ -25,6 +41,17 @@ def free_hosts(network, used):
     for host in network.hosts():
         if int(host) not in used:
             yield host
+
+
+def is_usable_host(network, address):
+    """Return whether address is a usable host according to network.hosts()."""
+    if address not in network:
+        return False
+    if network.prefixlen >= network.max_prefixlen - 1:
+        return True
+    if network.version == 4:
+        return address not in (network.network_address, network.broadcast_address)
+    return address != network.network_address
 
 
 def make_block(start, end):

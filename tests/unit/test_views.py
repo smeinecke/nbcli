@@ -64,6 +64,24 @@ def test_sort_records_missing_values_last():
     assert records[-1].dns_name == "no-addr"
 
 
+def test_sort_records_missing_values_last_when_descending():
+    """Missing values stay last even when the sort direction is reversed."""
+    missing = _rec({"id": 99, "dns_name": "no-addr"})
+    records = [missing, _addr(10), _addr(9)]
+
+    sort_records(records, ["-address"])
+
+    assert [r.address for r in records[:2]] == ["10.30.80.10/24", "10.30.80.9/24"]
+    assert records[-1] is missing
+
+
+def test_device_type_view_is_registered():
+    """The built-in device-type table view must be importable from nbcli.views."""
+    import nbcli.views as views
+
+    assert views.DcimDeviceTypesView.__name__ == "DcimDeviceTypesView"
+
+
 def test_formatter_json_cols_limits_fields():
     """--json --cols emits only the requested attribute paths."""
     out = Formatter(
@@ -114,3 +132,78 @@ def test_formatter_delim_no_header():
     ).string
 
     assert out == "10.30.80.15/24|"
+
+
+def test_formatter_delim_accepts_tuple_cols():
+    """Tuple columns use their custom header and attribute path in delimited output."""
+    out = Formatter(
+        [_addr(15, "db.example.com")],
+        sep="|",
+        cols=[("Address", "address"), ("DNS", "dns_name")],
+    ).string
+
+    assert out == "Address|DNS\n10.30.80.15/24|db.example.com"
+
+
+def test_formatter_json_accepts_tuple_cols():
+    """Tuple columns use their custom header as the trimmed json key."""
+    out = Formatter(
+        [_addr(15, "db.example.com")],
+        json_view=True,
+        cols=[("Address", "address"), ("DNS", "dns_name")],
+    ).string
+
+    assert json.loads(out) == [{"Address": "10.30.80.15/24", "DNS": "db.example.com"}]
+
+
+def test_formatter_invalid_programmatic_view_model_falls_back():
+    """A non-class programmatic view_model must fall back to BaseView, not crash."""
+    out = Formatter([_addr(15)], view_model=object()).string
+
+    assert "ID" in out
+    assert "15" in out
+
+
+def test_formatter_accepts_programmatic_view_class():
+    """A valid BaseView subclass remains usable as a programmatic view_model."""
+    from nbcli.views.tools import BaseView
+
+    class AddrView(BaseView):
+        def table_view(self):
+            self.add_col("Only Address", self.get_attr("address"))
+
+    out = Formatter([_addr(15)], view_model=AddrView).string
+
+    assert "Only Address" in out
+    assert "10.30.80.15/24" in out
+
+
+def test_formatter_delim_escapes_multiline_cells():
+    """Newlines inside delimited cells must not create fake extra rows."""
+    record = _rec({"id": 1, "address": "10.30.80.15/24", "description": "line1\nline2"})
+    out = Formatter([record], sep="|", cols=["address", "description"]).string
+
+    assert len(out.splitlines()) == 2
+    assert "line1\\nline2" in out
+
+
+def test_formatter_delim_escapes_multiline_default_view_cells():
+    """Newlines in programmatic/default view cells must not create fake rows."""
+    from nbcli.views.tools import BaseView
+
+    class DescView(BaseView):
+        def table_view(self):
+            self.add_col("Address", self.get_attr("address"))
+            self.add_col("Description", self.get_attr("description"))
+
+    record = _rec({"id": 1, "address": "10.30.80.15/24", "description": "line1\nline2"})
+    out = Formatter([record], sep="|", view_model=DescView).string
+
+    assert len(out.splitlines()) == 2
+    assert "line1\\nline2" in out
+
+
+def test_literal_string_none_is_not_rendered_as_missing():
+    """Only actual None/empty values may be rendered as the missing-value marker."""
+    out = Formatter([_rec({"id": 1, "name": "None"})], cols=["name"]).string
+    assert "None" in out

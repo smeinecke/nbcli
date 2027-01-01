@@ -20,13 +20,21 @@ def _delim_cell(value):
     """Convert a getter() result into a cell string for delimited output."""
     if value is None:
         return ""
-    return str(value)
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _col_parts(col):
+    """Return the display header and attribute path for a column spec."""
+    if isinstance(col, str):
+        return col, col
+    assert isinstance(col, tuple) and (len(col) == 2)
+    return str(col[0]), col[1]
 
 
 class BaseView:
     """Base (default) view used to create other netbox object views."""
 
-    def __init__(self, obj, cols=list()):
+    def __init__(self, obj, cols=None):
         """Populate _view based on defined table_view of passed cols."""
         assert isinstance(obj, Record)
         self._obj = obj
@@ -52,7 +60,7 @@ class BaseView:
 
     def add_col(self, header, value):
         """Convert header/value to string and add to view."""
-        if str(value).lower() in ["none", ""]:
+        if value is None or value == "":
             value = "-"
 
         self._view[str(header)] = str(value)
@@ -133,7 +141,7 @@ class Formatter:
         json_view=False,
         detail_view=False,
         view_model=None,
-        cols=list(),
+        cols=None,
         disable_header=False,
         sort=None,
         sep=None,
@@ -145,7 +153,7 @@ class Formatter:
         self.json_view = json_view
         self.detail_view = detail_view
         self.view_model = view_model
-        self.cols = cols
+        self.cols = cols if cols is not None else []
         self.disable_header = disable_header
         self.sort = sort
         self.sep = sep
@@ -206,23 +214,30 @@ class Formatter:
                 result = [result]
             if is_list_of_records(result):
                 result = [
-                    {str(col): _jsonable(getter(record, col)) for col in self.cols}
+                    {
+                        header: _jsonable(getter(record, path))
+                        for header, path in (_col_parts(col) for col in self.cols)
+                    }
                     for record in result
                 ]
         self._string = json.dumps(build(result))
 
     def _get_delim(self):
         if self.cols:
-            display = [[str(col) for col in self.cols]]
+            cols = [_col_parts(col) for col in self.cols]
+            display = [[header for header, _ in cols]]
             for entry in self.result:
-                display.append([_delim_cell(getter(entry, col)) for col in self.cols])
+                display.append([_delim_cell(getter(entry, path)) for _, path in cols])
         else:
             display = self._build_table()
 
         if self.disable_header:
             display.pop(0)
 
-        self._string = "\n".join(self.sep.join(str(c) for c in row) for row in display)
+        self._string = "\n".join(
+            self.sep.join(str(c).replace("\r", "\\r").replace("\n", "\\n") for c in row)
+            for row in display
+        )
 
     def _get_table(self):
         if self.sep is not None:
@@ -266,7 +281,7 @@ class Formatter:
                     self.view_model = view
                     return
 
-        if isinstance(self.view_model.__class__, BaseView.__class__):
+        if isinstance(self.view_model, type) and issubclass(self.view_model, BaseView):
             return
 
         self.view_model = BaseView
@@ -299,7 +314,7 @@ def nbprint(
     json_view=False,
     detail_view=False,
     view_model=None,
-    cols=list(),
+    cols=None,
     disable_header=False,
     sort=None,
     sep=None,

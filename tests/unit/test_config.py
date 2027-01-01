@@ -1,11 +1,13 @@
 """Tests for Config._load and get_session config handling."""
 
 import os
+import stat
+from unittest.mock import MagicMock
 
 import pytest
 import requests
 
-from nbcli.core.config import get_session
+from nbcli.core.config import Config, get_session
 
 CONFIG = """pynetbox:
   url: http://localhost:8080
@@ -104,3 +106,32 @@ def test_unconfigured_verify_still_honors_ca_bundle_env(tmp_path, monkeypatch):
     nb = _session(tmp_path, monkeypatch, CONFIG + "requests: {}\n")
 
     assert _captured_verify(nb, monkeypatch) == "/env-ca-bundle.pem"
+
+
+def test_init_user_config_is_not_world_readable(tmp_path, monkeypatch):
+    """A config that will contain API tokens is created with owner-only permissions."""
+    monkeypatch.setenv("NBCLI_DIR", str(tmp_path / "nbcli-home"))
+
+    Config(init=True)
+
+    mode = stat.S_IMODE((tmp_path / "nbcli-home" / "user_config.yml").stat().st_mode)
+    assert mode & 0o077 == 0
+
+
+def test_obsolete_private_key_settings_are_not_passed_to_pynetbox(tmp_path, monkeypatch):
+    """Legacy NetBox <=2.11 key settings must not crash modern pynetbox clients."""
+    _prepare(
+        tmp_path,
+        monkeypatch,
+        "pynetbox:\n"
+        "  url: http://netbox.example\n"
+        "  token: abc\n"
+        "  private_key: legacy-key\n"
+        "  private_key_file: /tmp/key\n",
+    )
+    create_api = MagicMock(return_value=MagicMock(name="api"))
+    monkeypatch.setattr("nbcli.core.config.pynetbox.api", create_api)
+    get_session()
+
+    assert "private_key" not in create_api.call_args.kwargs
+    assert "private_key_file" not in create_api.call_args.kwargs

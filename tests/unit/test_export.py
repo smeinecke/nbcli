@@ -138,11 +138,11 @@ def test_nonstandard_lookup_field():
     assert data["device_type"] == "A-2U-C"
 
 
-def test_unknown_related_object_falls_back_to_display():
+def test_unknown_related_object_falls_back_to_id():
     site = _site(group={"id": 1, "url": f"{_BASE}/dcim/site-groups/1/", "name": "Grp"})
-    # dcim.site_groups has no resolve entry - url-derived res also fails
+    # dcim.site_groups has no resolve entry - ids are the only round-trippable form
     data = _exporter().build([site])["site"][0]
-    assert data["group"] == "Grp"
+    assert data["group"] == 1
 
 
 def test_plain_data_dicts_pass_through():
@@ -152,10 +152,85 @@ def test_plain_data_dicts_pass_through():
     assert data["local_context_data"] == {"a": 1}
 
 
+def test_related_list_uses_endpoint_lookup_when_url_is_missing():
+    """A many-to-many key can identify its endpoint even without nested URLs."""
+    nb = _netbox()
+    nb.nbcli.rm = ResMgr(**{"test.items": {}, "test.things": {"lookup": "slug"}})
+    exporter = Exporter(nb, "item", _LOGGER)
+    obj = {
+        "name": "example",
+        "things": [{"id": 1, "name": "One", "slug": "one"}],
+    }
+
+    data = exporter.build([obj])
+
+    assert data["item"][0]["things"] == ["one"]
+
+
 def test_scalar_lists_pass_through():
     site = _site(asns=[65001, 65002])
     data = _exporter().build([site])["site"][0]
     assert data["asns"] == [65001, 65002]
+
+
+def test_nested_plain_data_is_not_treated_as_references():
+    """Keys inside custom/plain data mappings must not inherit endpoint meaning."""
+    nb = _netbox()
+    nb.nbcli.rm = ResMgr(**{"test.items": {}, "test.things": {"lookup": "slug"}})
+    exporter = Exporter(nb, "item", _LOGGER)
+    obj = {
+        "name": "example",
+        "custom_fields": {"things": {"id": 1, "slug": "data"}},
+    }
+
+    data = exporter.build([obj])
+
+    assert data["item"][0]["custom_fields"] == {"things": {"id": 1, "slug": "data"}}
+
+
+
+
+def test_readonly_fields_from_options_metadata_are_dropped():
+    """Writable POST metadata filters read-only rendered fields beyond the static list."""
+    options = {
+        "actions": {
+            "POST": {
+                "name": {"read_only": False},
+                "slug": {"read_only": False},
+                "status": {"read_only": False},
+                "occupied": {"read_only": True},
+            }
+        }
+    }
+    with patch("nbcli.commands.export.Request") as request_cls:
+        request_cls.return_value.options.return_value = options
+        data = _exporter().build([_site(occupied=False)])["site"][0]
+
+    assert "occupied" not in data
+    assert data["name"] == "DC 1"
+
+
+
+
+def test_options_body_wrapped_metadata_is_understood():
+    """NetBox/DRF variants nesting fields under actions.POST.body are supported."""
+    options = {
+        "actions": {
+            "POST": {
+                "body": {
+                    "name": {"read_only": False},
+                    "slug": {"read_only": False},
+                    "occupied": {"read_only": True},
+                }
+            }
+        }
+    }
+    with patch("nbcli.commands.export.Request") as request_cls:
+        request_cls.return_value.options.return_value = options
+        data = _exporter().build([_site(occupied=False)])["site"][0]
+
+    assert "occupied" not in data
+    assert data["name"] == "DC 1"
 
 
 def test_build_list_form():
@@ -179,11 +254,14 @@ def test_build_upsert_ipv6_lookup():
     assert "address" not in data["address:2001:db8::1/64"]
 
 
-def test_build_upsert_duplicate_warns(caplog):
+def test_build_upsert_duplicate_falls_back_to_list_form(caplog):
+    """Duplicate upsert keys must never silently drop exported objects."""
     with caplog.at_level(logging.WARNING, logger="nbcli.test"):
         data = _exporter(upsert=True).build([_site(), _site()])
     assert "Duplicate lookup value" in caplog.text
-    assert len(data) == 1
+    assert list(data) == ["site"]
+    assert len(data["site"]) == 2
+    assert [obj["name"] for obj in data["site"]] == ["DC 1", "DC 1"]
 
 
 def test_build_upsert_unknown_model_falls_back(caplog):
@@ -254,3 +332,90 @@ def test_run_no_results_warns(caplog):
             cmd.run()
 
     assert "No results found" in caplog.text
+
+
+def test_value_label_pairs_inside_plain_json_fields_are_not_collapsed():
+    """Only API choice fields collapse to value; user JSON data must round-trip."""
+    site = _site(custom_fields={"metadata": {"value": 1, "label": "one"}})
+
+    data = _exporter().build([site])["site"][0]
+
+    assert data["custom_fields"]["metadata"] == {"value": 1, "label": "one"}
+
+
+def test_options_empty_post_falls_back_to_put_metadata():
+    """An empty POST action must not hide usable PUT field metadata."""
+    options = {
+        "actions": {
+            "POST": {},
+            "PUT": {
+                "name": {"read_only": False},
+                "slug": {"read_only": False},
+                "occupied": {"read_only": True},
+            },
+        }
+    }
+    with patch("nbcli.commands.export.Request") as request_cls:
+        request_cls.return_value.options.return_value = options
+        data = _exporter().build([_site(occupied=False)])["site"][0]
+
+    assert "occupied" not in data
+    assert data["name"] == "DC 1"
+
+
+def test_run_empty_result_overwrites_output_file_with_empty_document(tmp_path):
+    """An empty export must not leave stale YAML in the target file."""
+    import argparse
+
+    from nbcli.commands.export import ExportSubCommand
+
+    out = tmp_path / "out.yml"
+    out.write_text("site:\n- name: stale\n")
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    cmd = ExportSubCommand(subparsers)
+    cmd.netbox = _netbox()
+    cmd.logger = _LOGGER
+    cmd.args = parser.parse_args(["export", "site", "-f", str(out)])
+
+    fake_filter = MagicMock()
+    fake_filter.result = []
+    with patch("nbcli.commands.export.Filter", return_value=fake_filter):
+        cmd.run()
+
+    assert yaml.safe_load(out.read_text()) == {"site": []}
+
+
+def test_generic_object_reference_strips_read_only_nested_object():
+    """Cable termination export must contain only writable object_type/object_id keys."""
+    termination = {
+        "object_type": "dcim.interface",
+        "object_id": 7,
+        "object": {"id": 7, "url": "http://x/api/dcim/interfaces/7/", "name": "eth0"},
+    }
+
+    assert _exporter()._value("a_terminations", termination) == {
+        "object_type": "dcim.interface",
+        "object_id": 7,
+    }
+
+
+def test_generic_object_shape_inside_plain_json_fields_is_preserved():
+    """User JSON that happens to use object_type/object_id must not be stripped."""
+    payload = {"object_type": "dcim.interface", "object_id": 7, "object": "user data"}
+    site = _site(custom_fields={"metadata": payload})
+    data = _exporter().serialize_obj(site)
+    assert data["custom_fields"]["metadata"] == payload
+
+
+def test_url_shaped_data_inside_plain_json_fields_is_preserved():
+    """A url key inside custom JSON is user data, not necessarily a NetBox reference."""
+    payload = {
+        "url": "http://x/api/dcim/sites/1/",
+        "id": 1,
+        "name": "DC 1",
+        "user_key": "must-survive",
+    }
+    site = _site(custom_fields={"metadata": payload})
+    data = _exporter().serialize_obj(site)
+    assert data["custom_fields"]["metadata"] == payload

@@ -2,11 +2,23 @@
 
 import ipaddress
 import json
+from argparse import ArgumentTypeError
 
 from pynetbox.core.query import RequestError
 from nbcli.commands.base import BaseSubCommand
 from nbcli.core.ipam import find_free_blocks, resolve_prefix, used_address_ints
 from nbcli.core.utils import rend_table
+
+
+def _positive_int(value):
+    """Parse a positive integer argparse value."""
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise ArgumentTypeError(f"invalid positive integer value: {value!r}") from exc
+    if number < 1:
+        raise ArgumentTypeError("value must be a positive integer")
+    return number
 
 
 class IpBlocksSubCommand(BaseSubCommand):
@@ -26,14 +38,14 @@ class IpBlocksSubCommand(BaseSubCommand):
 
         self.parser.add_argument(
             "--ongoing",
-            type=int,
+            type=_positive_int,
             metavar="COUNT",
             help="Search for blocks with at least COUNT consecutive available IPs.",
         )
 
         self.parser.add_argument(
             "--pick",
-            type=int,
+            type=_positive_int,
             metavar="COUNT",
             help="Print COUNT free IPs from the first block with enough space.",
         )
@@ -44,7 +56,7 @@ class IpBlocksSubCommand(BaseSubCommand):
 
         self.parser.add_argument(
             "--limit",
-            type=int,
+            type=_positive_int,
             default=10000,
             metavar="LIMIT",
             help="Maximum number of addresses to evaluate (default: 10000).",
@@ -70,35 +82,30 @@ class IpBlocksSubCommand(BaseSubCommand):
         try:
             network = ipaddress.ip_network(self.args.prefix, strict=False)
         except ValueError as exc:
-            self.logger.critical("Invalid prefix: %s", exc)
-            return
+            self.fail("Invalid prefix: %s", exc)
 
         if network.num_addresses > self.args.limit:
-            self.logger.critical(
+            self.fail(
                 "Prefix %s contains %s addresses, exceeds --limit %s",
                 network,
                 network.num_addresses,
                 self.args.limit,
             )
-            return
 
         try:
             nb_prefix = resolve_prefix(self.netbox, network)
-        except RequestError as exc:
-            self.logger.critical("Error querying NetBox for prefix %s: %s", network, exc)
-            return
+        except (RequestError, ValueError) as exc:
+            self.fail("Error querying NetBox for prefix %s: %s", network, exc)
 
         if nb_prefix is None:
-            self.logger.warning("Prefix %s not found in NetBox", network)
-            return
+            self.fail("Prefix %s not found in NetBox", network)
 
         self.logger.info("Found prefix %s (%s)", nb_prefix, nb_prefix.id)
 
         try:
-            used = used_address_ints(self.netbox, network)
+            used = used_address_ints(self.netbox, network, vrf=getattr(nb_prefix, "vrf", None))
         except RequestError as exc:
-            self.logger.critical("Error querying addresses in %s: %s", network, exc)
-            return
+            self.fail("Error querying addresses in %s: %s", network, exc)
 
         hosts = list(network.hosts())
         if not hosts:
@@ -139,8 +146,7 @@ class IpBlocksSubCommand(BaseSubCommand):
                 break
 
         if not picked:
-            self.logger.warning("No block with %s consecutive free IPs found", count)
-            return
+            self.fail("No block with %s consecutive free IPs found", count)
 
         if self.args.json:
             print(json.dumps(picked))

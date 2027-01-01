@@ -1,7 +1,9 @@
 """Sub command to launch python shell preloaded with pynetbox objects."""
 
 import importlib.util
+import os
 import sys
+import traceback
 import pynetbox
 from pynetbox.core.endpoint import Endpoint
 from nbcli.commands.base import BaseSubCommand
@@ -16,6 +18,8 @@ class Shell:
         self, netbox, interactive_shell=None, script=None, cmd=None, interact=False, logger=None
     ):
         """Initialize Shell object."""
+        if script and cmd:
+            raise ValueError("script and -c are mutually exclusive")
         if importlib.util.find_spec("IPython") is None:
             interactive_shell = "python"
 
@@ -37,7 +41,15 @@ class Shell:
 
     def build_ns(self):
         """Build the namespace to pass to the nbcli shell."""
-        self.ns = dict(Netbox=self.netbox, nblogger=self.logger, nbprint=nbprint)
+        self.ns = dict(
+            __name__="__main__",
+            __doc__=None,
+            Netbox=self.netbox,
+            nblogger=self.logger,
+            nbprint=nbprint,
+        )
+        if self.script:
+            self.ns["__file__"] = self.script
 
         for res in self.netbox.nbcli.rm:
             name = res.alias.title().replace("_", "")
@@ -65,16 +77,40 @@ class Shell:
             self.logger.debug("readline not available for import.")
             pass
 
-        console = InteractiveConsole(locals=self.ns)
-        if self.cmd:
-            console.runcode(self.cmd)
-        elif self.script:
-            with open(self.script) as fh:
-                console.runcode(fh.read())
-            if self.interact:
-                console.interact(banner="")
-        else:
-            console.interact(banner=self.banner)
+        class RaisingConsole(InteractiveConsole):
+            def showtraceback(self):
+                _exc_type, exc, traceback = sys.exc_info()
+                raise exc.with_traceback(traceback)
+
+        console_cls = RaisingConsole if self.cmd or self.script else InteractiveConsole
+        console = console_cls(locals=self.ns)
+        old_argv = sys.argv[:]
+        old_path = sys.path[:]
+        try:
+            if self.script:
+                sys.argv = [self.script]
+                sys.path.insert(0, os.path.dirname(os.path.abspath(self.script)))
+            elif self.cmd:
+                sys.argv = ["-c"]
+                sys.path.insert(0, "")
+
+            if self.cmd:
+                console.runcode(compile(self.cmd, "<string>", "exec"))
+            elif self.script:
+                try:
+                    with open(self.script) as fh:
+                        console.runcode(compile(fh.read(), self.script, "exec"))
+                except Exception:
+                    if not self.interact:
+                        raise
+                    traceback.print_exc()
+                if self.interact:
+                    console.interact(banner="")
+            else:
+                console.interact(banner=self.banner)
+        finally:
+            sys.argv = old_argv
+            sys.path[:] = old_path
 
     def ipython(self):
         """Launch IPython shell."""

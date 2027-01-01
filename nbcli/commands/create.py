@@ -1,11 +1,37 @@
 """Sub command to create and/or update objects as defined in YAML file."""
 
-import requests
 import yaml
-from pynetbox.core.query import ContentError, RequestError
-from nbcli.core.utils import app_model_by_loc
+from nbcli.core.choices import ChoiceNormalizer
+from nbcli.core.utils import app_model_by_loc, assign_write_value, redact_sensitive
 from nbcli.commands.base import BaseSubCommand
 from nbcli.commands.tools import NbArgs
+
+
+class CreateYAMLLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys."""
+
+
+def _construct_unique_mapping(loader, node, deep=False):
+    seen = set()
+    for key_node, _value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        key = loader.construct_object(key_node, deep=True)
+        if key in seen:
+            raise ValueError("Duplicate YAML key %r at line %s" % (key, node.start_mark.line + 1))
+        seen.add(key)
+    loader.flatten_mapping(node)
+    return dict(loader.construct_pairs(node, deep=deep))
+
+
+CreateYAMLLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def load_create_yaml(text):
+    """Load create YAML documents while rejecting duplicate mapping keys."""
+    return yaml.load_all(text, Loader=CreateYAMLLoader)
 
 
 class Upsert:
@@ -18,14 +44,12 @@ class Upsert:
         if isinstance(data, list):
             for d in data:
                 if not isinstance(d, dict):
-                    logger.error("Skipping non-mapping item for '%s': %r", model, d)
-                    continue
+                    raise ValueError("non-mapping item for '%s': %r" % (model, d))
                 Upsert(netbox, logger, model, d, res=res, parent=parent)
             return
 
         if not isinstance(data, dict):
-            logger.error("'%s' must be a mapping or list of mappings, got %r", model, data)
-            return
+            raise ValueError("'%s' must be a mapping or list of mappings, got %r" % (model, data))
 
         self.netbox = netbox
         self.logger = logger
@@ -39,7 +63,7 @@ class Upsert:
         self.args = None
         self.obj = None
         self.children = list()  # list of tuples (model, data, res)
-        self._choices = None
+        self._choice_normalizer = ChoiceNormalizer(netbox, logger)
 
         self.proc_model()
 
@@ -93,6 +117,10 @@ class Upsert:
         if result:
             self.obj = result[0]
 
+    def _write_arg(self, key, value):
+        """Set a write field, letting explicit object data override inherited data."""
+        assign_write_value(self.args.kwargs, key, value, self.args.action)
+
     def proc_model(self):
         """Process model string (key), and resolve if needed."""
         # A trailing '^' on the model key excludes the parent object's reply
@@ -114,16 +142,16 @@ class Upsert:
                 self.args = NbArgs(self.netbox, action="patch")
             else:
                 self.args = NbArgs(self.netbox, action="post")
-                if self.res.lookup not in self.data:
-                    self.args.update(self.res.lookup, kws)
+            self._add_parent_arg()
+            if not self.obj and self.res.lookup not in self.data:
+                self._write_arg(self.res.lookup, kws)
         else:
             lookup_value = self.data.get(self.res.lookup)
             if self._lookup_ready(lookup_value):
                 self._set_existing_obj(lookup_value, scope_by_parent)
             action = "patch" if self.obj else "post"
             self.args = NbArgs(self.netbox, action=action)
-
-        self._add_parent_arg()
+            self._add_parent_arg()
 
     def action(self):
         """Perform the create or update action for defined object."""
@@ -131,84 +159,23 @@ class Upsert:
             self.proc_data_items(key, value)
 
         if self.obj:
-            self.logger.info("Updating %s with data: %s", str(self.obj), str(self.args.kwargs))
+            self.logger.info(
+                "Updating %s with data: %s", str(self.obj), str(redact_sensitive(self.args.kwargs))
+            )
             self.obj.update(self.args.kwargs)
         else:
-            self.logger.info("Creating %s with data: %s", self.res.alias, str(self.args.kwargs))
+            self.logger.info(
+                "Creating %s with data: %s", self.res.alias, str(redact_sensitive(self.args.kwargs))
+            )
             self.obj = self.ep.create(**self.args.kwargs)
-
-    def _get_choices(self):
-        """Return endpoint choice metadata, if the API exposes it."""
-        if self._choices is not None:
-            return self._choices
-
-        cache = getattr(self.netbox.nbcli, "_nbcli_choices_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self.netbox.nbcli._nbcli_choices_cache = cache
-        if self.res.model in cache:
-            self._choices = cache[self.res.model]
-            return self._choices
-
-        try:
-            choices = self.ep.choices()
-        except (
-            AttributeError,
-            ContentError,
-            RequestError,
-            ValueError,
-            requests.RequestException,
-        ) as exc:
-            self.logger.debug("Could not inspect choices for %s: %s", self.res.model, exc)
-            choices = {}
-        self._choices = choices if isinstance(choices, dict) else {}
-        cache[self.res.model] = self._choices
-        return self._choices
-
-    @staticmethod
-    def _choice_entries(choices):
-        """Normalize supported OPTIONS choice shapes to a list of mappings."""
-        if isinstance(choices, dict):
-            if "value" in choices or "label" in choices:
-                return [choices]
-            return [
-                choice if isinstance(choice, dict) else {"value": choice_key, "label": str(choice)}
-                for choice_key, choice in choices.items()
-            ]
-        if isinstance(choices, list):
-            return [choice for choice in choices if isinstance(choice, dict)]
-        return []
 
     def _normalize_choice_value(self, key, value):
         """Map a choice field display label back to its API value."""
-        if not isinstance(value, str) or not value:
-            return value
-
-        entries = self._choice_entries(self._get_choices().get(key))
-        if not entries:
-            return value
-
-        for choice in entries:
-            if choice.get("value") == value:
-                return value
-        for choice in entries:
-            choice_label = choice.get("label") or choice.get("display_name")
-            if choice_label == value:
-                return choice.get("value", value)
-
-        folded = value.casefold()
-        for choice in entries:
-            choice_value = choice.get("value")
-            choice_label = choice.get("label") or choice.get("display_name")
-            if (choice_value is not None and str(choice_value).casefold() == folded) or (
-                choice_label is not None and str(choice_label).casefold() == folded
-            ):
-                return choice.get("value", value)
-        return value
+        return self._choice_normalizer.normalize(self.ep, self.res.model, key, value)
 
     def _resolve_tag(self, value):
         """Resolve one tag name or slug to its numeric NetBox id."""
-        if isinstance(value, (int, dict)):
+        if isinstance(value, dict) or (isinstance(value, int) and not isinstance(value, bool)):
             return value
         if not isinstance(value, str):
             self.logger.warning("Could not resolve tag %r", value)
@@ -232,10 +199,94 @@ class Upsert:
             self.logger.warning("Could not resolve tag '%s'", value)
         return None
 
+    @staticmethod
+    def _is_scalar_list(value):
+        """Return whether value is a list containing no nested objects."""
+        return isinstance(value, list) and all(not isinstance(item, (dict, list)) for item in value)
+
+    def _proc_reference_id(self, key, value, res):
+        """Apply an already-numeric reference id using the write reply mapping."""
+        reply_items = getattr(res.reply, self.args.action) or ()
+        mapped = []
+        has_id = False
+        for reply_key, reply_attr in reply_items:
+            if reply_attr == "id":
+                mapped.append((reply_key, value))
+                has_id = True
+            elif (
+                isinstance(reply_attr, str)
+                and reply_attr.startswith("~")
+                and reply_attr.endswith("~")
+            ):
+                mapped.append((reply_key, reply_attr.strip("~")))
+
+        if not has_id:
+            self.logger.warning("'%s' is not writable as a reference id", key)
+            return
+        for reply_key, reply_value in mapped:
+            self._write_arg(reply_key, reply_value)
+
+    def _proc_reference(self, key, value, res):
+        """Resolve one scalar reference and apply it only when unambiguous."""
+        if isinstance(value, int) and not isinstance(value, bool):
+            self._proc_reference_id(key, value, res)
+            return
+
+        resolver = NbArgs(self.netbox, action=self.args.action)
+        _, result = resolver.resolve(key, value, res=res)
+        if len(result) == 1:
+            for reply_key, reply_value in resolver.kwargs.items():
+                self._write_arg(reply_key, reply_value)
+        elif result:
+            self.logger.warning(
+                "Could not resolve '%s: %s' unambiguously (%s matches)",
+                key,
+                value,
+                len(result),
+            )
+        else:
+            self.logger.warning("Could not resolve '%s: %s'", key, value)
+
+    def _proc_reference_list(self, key, value, res):
+        """Resolve scalar lookup values for a many-to-many reference to ids."""
+        resolved = []
+        failed = False
+        for item in value:
+            if isinstance(item, int) and not isinstance(item, bool):
+                resolved.append(item)
+                continue
+            if not isinstance(item, str):
+                self.logger.warning("Could not resolve '%s' list item %r", key, item)
+                failed = True
+                continue
+
+            resolver = NbArgs(self.netbox, action=self.args.action)
+            _, result = resolver.resolve(key, item, res=res)
+            if len(result) == 1:
+                resolved.append(result[0].id)
+            else:
+                if result:
+                    self.logger.warning(
+                        "Could not resolve '%s: %s' unambiguously (%s matches)",
+                        key,
+                        item,
+                        len(result),
+                    )
+                else:
+                    self.logger.warning("Could not resolve '%s: %s'", key, item)
+                failed = True
+
+        if failed:
+            self.logger.warning(
+                "Skipping '%s' because at least one reference could not be resolved", key
+            )
+            return
+        self._write_arg(key, resolved)
+
     def _proc_tags(self, key, value):
         """Resolve tag names/slugs in the universal tags list to ids."""
         if value is None:
-            self.args.update(key, [])
+            self._write_arg(key, [])
             return
 
         items = value if isinstance(value, list) else [value]
@@ -251,12 +302,14 @@ class Upsert:
         if failed:
             self.logger.warning("Skipping '%s' because at least one tag could not be resolved", key)
             return
-        self.args.update(key, resolved)
+        self._write_arg(key, resolved)
 
     def proc_data_items(self, key, value):
         """Process individual key, value pair to determine what to do with it."""
         rstr = key.split(":")[0].rstrip("^")
         res = self.res.get(rstr) or self.netbox.nbcli.rm.get(rstr)
+        if not res and self._is_scalar_list(value):
+            res = self.netbox.nbcli.rm.get_endpoint(rstr)
 
         if key == "tags":
             self._proc_tags(key, value)
@@ -264,9 +317,11 @@ class Upsert:
             # The key is a declared literal field of this model (e.g. the
             # 'role' choice field on ip_addresses) - plain data, never a
             # reference even if another model claims the alias globally.
-            self.args.update(key, self._normalize_choice_value(key, value))
+            self._write_arg(key, self._normalize_choice_value(key, value))
         elif res:
-            if (":" in key) and (value is None):
+            if self._is_scalar_list(value):
+                self._proc_reference_list(key, value, res)
+            elif (":" in key) and (value is None):
                 self.children.append((key, {}, res))
             elif isinstance(value, (dict, list)):
                 self.children.append((key, value, res))
@@ -275,13 +330,11 @@ class Upsert:
                 # ipam.ip_addresses) - the value is data, not a reference.
                 # An explicit null is also literal data (clears the field on
                 # update).
-                self.args.update(key, self._normalize_choice_value(key, value))
+                self._write_arg(key, self._normalize_choice_value(key, value))
             else:
-                _, result = self.args.resolve(key, value, res=res)
-                if not result:
-                    self.logger.warning("Could not resolve '%s: %s'", key, value)
+                self._proc_reference(key, value, res)
         else:
-            self.args.update(key, self._normalize_choice_value(key, value))
+            self._write_arg(key, self._normalize_choice_value(key, value))
 
     def proc_children(self):
         """Run Upsert on any child objects found."""
@@ -316,16 +369,15 @@ class CreateSubCommand(BaseSubCommand):
         """
         with open(self.args.file) as fh:
             self.logger.debug("Reading yaml file")
-            data_stream = yaml.safe_load_all(fh.read())
+            data_stream = load_create_yaml(fh.read())
 
         for data in data_stream:
             if not data:
                 # empty document (e.g. a trailing '---' in the file)
                 continue
             if not isinstance(data, dict):
-                self.logger.error("Skipping non-mapping YAML document: %s", data)
-                continue
-            self.logger.debug(data)
+                raise ValueError("non-mapping YAML document: %r" % (data,))
+            self.logger.debug(redact_sensitive(data))
             for key, value in data.items():
                 assert self.netbox.nbcli.rm.get(key.split(":")[0].rstrip("^")), (
                     f"Unknown model '{key.split(':')[0]}' in {self.args.file}"

@@ -2,11 +2,13 @@
 
 import logging
 from importlib.resources import files
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import yaml
 
-from nbcli.commands.create import Upsert
+import pytest
+
+from nbcli.commands.create import Upsert, load_create_yaml
 from nbcli.core.utils import ResMgr
 
 _RESDICT = yaml.safe_load((files("nbcli.core") / "resolve_reference.yml").read_text())
@@ -82,6 +84,58 @@ def test_self_model_reference_alias_still_resolves():
         call(name="USA"),
     ]
     nb.dcim.regions.create.assert_called_once_with(name="NY", slug="ny", parent=3)
+
+
+def test_ambiguous_reference_does_not_write_an_id_list():
+    """A scalar reference matching multiple objects must not become an invalid list."""
+    nb = _netbox()
+    site1 = MagicMock(name="site-one")
+    site1.id = 7
+    site2 = MagicMock(name="site-two")
+    site2.id = 8
+    nb.dcim.sites.filter.return_value = [site1, site2]
+
+    _upsert(nb, {"device": [{"name": "web-1", "site": "DC"}]})
+
+    nb.dcim.devices.create.assert_called_once_with(name="web-1")
+
+
+
+
+def test_integer_scalar_reference_is_used_as_id():
+    """A numeric scalar reference is already an id and needs no lookup query."""
+    nb = _netbox()
+
+    _upsert(nb, {"device": [{"name": "web-1", "site": 7}]})
+
+    nb.dcim.sites.filter.assert_not_called()
+    nb.dcim.devices.create.assert_called_once_with(name="web-1", site=7)
+
+
+
+
+def test_integer_reference_uses_custom_write_field_name():
+    """A numeric 'device_role' id is written to NetBox 4.x's 'role' field."""
+    nb = _netbox()
+
+    _upsert(nb, {"device": [{"name": "web-1", "device_role": 9}]})
+
+    nb.dcim.device_roles.filter.assert_not_called()
+    nb.dcim.devices.create.assert_called_once_with(name="web-1", role=9)
+
+
+
+
+def test_integer_reference_applies_required_constant_reply_fields():
+    """Cable termination ids must also emit their constant content type."""
+    nb = _netbox()
+
+    _upsert(nb, {"cable": [{"interface_a": 7, "interface_b": 8}]})
+
+    nb.dcim.cables.create.assert_called_once_with(
+        a_terminations=[{"object_type": "dcim.interface", "object_id": 7}],
+        b_terminations=[{"object_type": "dcim.interface", "object_id": 8}],
+    )
 
 
 def test_unresolvable_reference_warns(caplog):
@@ -269,25 +323,23 @@ def test_device_role_field_uses_netbox4_name():
     nb.dcim.devices.create.assert_called_once_with(name="web-1", role=9)
 
 
-def test_non_mapping_list_item_skipped(caplog):
-    """'region: [foo]' logs an error instead of crashing on .items()."""
+def test_non_mapping_list_item_is_invalid_input():
+    """'region: [foo]' is invalid input and must fail the command."""
     nb = _netbox()
 
-    with caplog.at_level(logging.ERROR, logger="nbcli.test"):
+    with pytest.raises(ValueError, match="non-mapping"):
         _upsert(nb, {"region": ["foo"]})
 
-    assert "non-mapping" in caplog.text
     nb.dcim.regions.create.assert_not_called()
 
 
-def test_scalar_model_data_skipped(caplog):
-    """'region: foo' logs an error instead of crashing on .items()."""
+def test_scalar_model_data_is_invalid_input():
+    """'region: foo' is invalid input and must fail the command."""
     nb = _netbox()
 
-    with caplog.at_level(logging.ERROR, logger="nbcli.test"):
+    with pytest.raises(ValueError, match="must be a mapping"):
         _upsert(nb, {"region": "foo"})
 
-    assert "must be a mapping" in caplog.text
     nb.dcim.regions.create.assert_not_called()
 
 
@@ -445,6 +497,47 @@ def test_choice_mapping_shape_normalizes_to_api_value():
     ep.create.assert_called_once_with(address="10.30.30.34/25", status="active")
 
 
+
+
+def test_choice_mapping_shape_with_nested_label_metadata():
+    """Value-keyed choice mappings may carry nested label metadata."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.return_value = {"status": {"active": {"label": "Active"}}}
+
+    _upsert(nb, {"address": [{"address": "10.30.30.41/25", "status": "Active"}]})
+
+    ep.create.assert_called_once_with(address="10.30.30.41/25", status="active")
+
+
+
+
+def test_choice_fallback_reads_body_wrapped_options_metadata():
+    """If pynetbox cannot parse body-wrapped OPTIONS, create reads the body itself."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+    ep.choices.return_value = {}
+    options = {
+        "actions": {
+            "POST": {
+                "body": {
+                    "status": {
+                        "choices": [{"value": "active", "display_name": "Active"}]
+                    }
+                }
+            }
+        }
+    }
+
+    with patch("nbcli.core.choices.Request") as request_cls:
+        request_cls.return_value.options.return_value = options
+        _upsert(nb, {"address": [{"address": "10.30.30.42/25", "status": "Active"}]})
+
+    ep.create.assert_called_once_with(address="10.30.30.42/25", status="active")
+
+
 def test_choice_metadata_failure_is_nonfatal():
     """If OPTIONS metadata is unavailable, the original value is sent."""
     nb = _netbox()
@@ -474,3 +567,113 @@ def test_caret_existing_child_applies_parent_args_once():
     nb.dcim.interface_templates.filter.assert_called_once_with(name="Mgmt")
     update_kwargs = template.update.call_args.args[0]
     assert update_kwargs["device_type"] == 5
+
+
+def test_scalar_reference_list_resolves_by_endpoint_basename():
+    """A scalar list whose key matches an endpoint is a many-to-many reference."""
+    nb = _netbox()
+    nb.nbcli.rm = ResMgr(**{"test.items": {}, "test.things": {}})
+    nb.test.items.filter.return_value = []
+    thing1 = MagicMock(name="thing-one")
+    thing1.id = 21
+    thing2 = MagicMock(name="thing-two")
+    thing2.id = 22
+    nb.test.things.filter.side_effect = [[thing1], [thing2]]
+
+    _upsert(nb, {"item": [{"name": "example", "things": ["one", "two"]}]})
+
+    assert nb.test.things.filter.call_args_list == [call(name="one"), call(name="two")]
+    nb.test.items.create.assert_called_once_with(name="example", things=[21, 22])
+
+
+def test_integer_reference_list_passes_through_as_ids():
+    """Already-numeric many-to-many values do not need lookup queries."""
+    nb = _netbox()
+    nb.nbcli.rm = ResMgr(**{"test.items": {}, "test.things": {}})
+    nb.test.items.filter.return_value = []
+
+    _upsert(nb, {"item": [{"name": "example", "things": [21, 22]}]})
+
+    nb.test.things.filter.assert_not_called()
+    nb.test.items.create.assert_called_once_with(name="example", things=[21, 22])
+
+
+def test_sensitive_values_are_redacted_from_create_logs(caplog):
+    """Create logs must not echo token/password-like field values."""
+    nb = _netbox()
+
+    with caplog.at_level(logging.INFO, logger="nbcli.test"):
+        _upsert(
+            nb,
+            {
+                "address": [
+                    {
+                        "address": "10.30.30.40/25",
+                        "description": "public",
+                        "custom_fields": {"api_token": "super-secret"},
+                    }
+                ]
+            },
+        )
+
+    assert "super-secret" not in caplog.text
+    assert "public" in caplog.text
+    assert "***" in caplog.text
+
+
+def test_empty_list_is_literal_update_data_not_a_child_object():
+    """An empty list must clear/list-assign the field rather than disappear."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    existing = MagicMock(name="device")
+    ep.filter.return_value = [existing]
+
+    _upsert(nb, {"device": [{"name": "server1", "tags": []}]})
+
+    existing.update.assert_called_once_with({"name": "server1", "tags": []})
+
+
+def test_explicit_child_reference_overrides_inherited_parent_reference():
+    """A child object's explicit reference must not be combined with its parent's."""
+    nb = _netbox()
+    parent = MagicMock(name="parent-device")
+    parent.id = 5
+    other = MagicMock(name="other-device")
+    other.id = 9
+    nb.dcim.devices.filter.side_effect = [[parent], [other]]
+    nb.dcim.interfaces.filter.return_value = []
+
+    _upsert(
+        nb,
+        {"device:server": {"interface": [{"name": "eth0", "device": "other"}]}},
+    )
+
+    nb.dcim.interfaces.create.assert_called_once_with(name="eth0", device=9)
+
+
+def test_boolean_reference_list_item_is_not_treated_as_id_one():
+    """YAML booleans must never be silently coerced to object id 1."""
+    nb = _netbox()
+    nb.nbcli.rm = ResMgr(**{"test.items": {}, "test.things": {}})
+    nb.test.items.filter.return_value = []
+
+    _upsert(nb, {"item": [{"name": "example", "things": [True]}]})
+
+    nb.test.items.create.assert_called_once_with(name="example")
+
+
+def test_boolean_tag_is_not_treated_as_id_one():
+    """YAML booleans must never be silently coerced to tag id 1."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.filter.return_value = []
+
+    _upsert(nb, {"device": [{"name": "server1", "tags": [True]}]})
+
+    ep.create.assert_called_once_with(name="server1")
+
+
+def test_duplicate_yaml_keys_are_invalid_input():
+    """Duplicate mapping keys must not silently discard part of a create file."""
+    with pytest.raises(ValueError, match="Duplicate YAML key"):
+        list(load_create_yaml("region:\n- name: one\nregion:\n- name: two\n"))

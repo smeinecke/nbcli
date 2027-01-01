@@ -104,7 +104,7 @@ class SearchSubCommand(BaseSubCommand):
 
         self.search_limit = self.args.limit
         if self.search_limit is None:
-            self.search_limit = self.netbox.nbcli.conf.nbcli.get("filter_limit", 15)
+            self.search_limit = self.netbox.nbcli.conf.nbcli.get("filter_limit", 50)
         self.search_limit = int(self.search_limit)
 
         if self.args.obj_type:
@@ -124,6 +124,9 @@ class SearchSubCommand(BaseSubCommand):
         else:
             for obj_type in modellist:
                 self.results.append(self.search_model(obj_type))
+
+        if self.args.obj_type and any(r.get("error") for r in self.results):
+            self.fail('Error searching "%s"', self.args.obj_type)
 
         self.results = [r for r in self.results if r["records"]]
         self.result_count = len(self.results)
@@ -149,22 +152,28 @@ class SearchSubCommand(BaseSubCommand):
                 result = list(model.filter(self.args.searchterm))
             else:
                 result = rs_limit(model.filter(self.args.searchterm), self.search_limit)
-            full_count = model.count(self.args.searchterm)
             if len(result) > 0:
                 records = list(result)
                 result_data["records"] = records
                 result_data["result_str"] += f"{obj_type.title()}\n{'=' * len(obj_type)}\n"
                 result_data["result_str"] += self.nbprint(records, string=True)
-                if len(records) < full_count:
+                try:
+                    full_count = model.count(self.args.searchterm)
+                except RequestError as err:
+                    self.logger.warning('Error counting "%s" results: %s', obj_type, err)
+                    full_count = None
+                if full_count is not None and len(records) < full_count:
                     result_data["result_str"] += (
                         f"\n*** See all {full_count} results: "
                         f"'$nbcli filter {obj_type} {self.args.searchterm} --dl' ***"
                     )
 
         except AssertionError as err:
+            result_data["error"] = str(err)
             self.logger.warning('No API endpoint found for "%s".', obj_type)
             self.logger.warning(err)
         except RequestError as err:
+            result_data["error"] = str(err)
             if err.req.status_code == 404:
                 self.logger.warning('No API endpoint found for "%s".', obj_type)
             else:

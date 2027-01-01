@@ -55,7 +55,7 @@ integration-test:
 	pytest tests/integration -v --tb=short
 
 # Validate the code (format + check + complexity/security/type tools)
-validate: format check complexity bandit vulture pyright
+validate: format check complexity xenon bandit vulture pyright
 	@echo "Validation passed. Your code is ready to push."
 
 # Docker build targets

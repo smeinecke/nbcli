@@ -3,9 +3,9 @@
 ```
 $ nbcli filter -h
 usage: nbcli filter [-h] [-v] [-q] [--json | --detail] [--view VIEW]
-                    [--cols [COLS ...]] [--sort FIELD [FIELD ...]]
+                    [--cols COLS [COLS ...]] [--sort FIELD [FIELD ...]]
                     [--delim SEP] [--nh] [--dl] [-a | -c | -D |
-                    --ud [UD ...] | --de [DE ...]] [-y] [--pre PRE]
+                    --ud UD [UD ...] | --de DE [DE ...]] [-y] [--pre PRE]
                     model [args ...]
 
 Filter Netbox objects by searchterm and object properties.
@@ -24,7 +24,7 @@ options:
   --json                Display results as json string.
   --detail              Display more detailed info for results.
   --view VIEW           View model to use
-  --cols [COLS ...]     Custom columns for table output. Also limits the fields of each object in --json output.
+  --cols COLS [COLS ...]     Custom columns for table output. Also limits the fields of each object in --json output.
   --sort FIELD [FIELD ...]
                         Sort results by attribute path(s) (e.g. 'address', 'vlan.vid'). IP addresses sort numerically; prefix FIELD with '-' for descending (use the --sort=-FIELD form).
   --delim SEP           Separate columns with SEP instead of a padded table (e.g. '|'; escapes like '\t' are decoded).
@@ -34,9 +34,9 @@ options:
   -a, --all             List all object from endpoint.
   -c, --count           Return the count of objects in filter.
   -D, --delete          Delete Object(s) returned by filter. [WIP]
-  --ud, --update [UD ...]
+  --ud, --update UD [UD ...]
                         Update object(s) returned by filter with given kwargs. [WIP]
-  --de, --detail-endpoint [DE ...]
+  --de, --detail-endpoint DE [DE ...]
                         List results from detail endpoint With optional kwargs. [WIP]
   -y, --yes             Do not prompt for confirmation on delete/update.
   --pre, --stdin-prefix PRE
@@ -56,7 +56,7 @@ Usage Examples:
   $ nbcli filter device_type manufacturer:ACME
 
 - Update tenant on devices returned by filter:
-  $ nbcli filter device name=server1 -ud tenant:tenant2
+  $ nbcli filter device name=server1 --ud tenant:tenant2
 
 - Delete IP addresses returned by filter:
   $ nbcli filter address 192.168.1.1 -D
@@ -171,7 +171,7 @@ And stacked to include more results
 
 ```
 nbcli filter device rack:1.1 rack:1.2
-nbcli filter device rack:1.1:1.2
+nbcli filter device rack:1.1~rack:1.2
 ```
 
 !!! note
@@ -198,7 +198,8 @@ nbcli filter device rack:1.1:1.2
     or vlan `ipam.roles`. Fields declared `literal` for the model (choice
     fields like `role` on ip addresses) are passed through as plain keyword
     arguments instead - `nbcli filter address role:vip` is equivalent to
-    `role=vip`.
+    `role=vip`. Choice fields accept both API values and display labels;
+    labels are converted through the endpoint's OPTIONS metadata when available.
 
 ## Compound-resolve arguments [WIP]
 
@@ -229,6 +230,8 @@ of modifying anything.
 
 Update objects returned by filter.
 Values can be updated with keyword arguments and/or auto-resolve arguments.
+Choice fields accept both API values (`vip`) and display labels (`VIP`); labels
+are converted through the endpoint's OPTIONS metadata when available.
 
 ```
 $ nbcli filter rack tenant:ENCOM --ud status=reserved 'site:NY DC-1'
@@ -272,7 +275,7 @@ command are displayed.
   --json                Display results as json string.
   --detail              Display more detailed info for results.
   --view VIEW           View model to use
-  --cols [COLS [COLS ...]]
+  --cols COLS [COLS ...]
                         Custom columns for table output.
   --sort FIELD [FIELD ...]
                         Sort results by attribute path(s)
@@ -389,7 +392,9 @@ Sort results by one or more attribute paths (the same paths `--cols`
 accepts). IP addresses and prefixes sort numerically (including IPv6),
 numbers numerically, everything else alphabetically; missing values sort
 last. Prefix a field with `-` for descending order - because of argparse
-rules it has to be written as `--sort=-field`.
+rules it has to be written as `--sort=-field`. Repeated `--sort` options are
+combined, so mixed directions can be written as
+`--sort rack position --sort=-address`.
 
 ```
 $ nbcli filter address '10.30.80.' --sort address

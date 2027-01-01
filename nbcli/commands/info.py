@@ -72,7 +72,7 @@ class InfoSubCommand(BaseSubCommand):
                     print(disp)
 
                 else:
-                    self.logger.warning("Unsupported model: '%s'", self.args.models)
+                    self.fail("Unsupported model: '%s'", self.args.models)
 
         else:
             print(
@@ -90,7 +90,7 @@ class InfoSubCommand(BaseSubCommand):
                     print("nbcli environment variables:")
                     for key, val in nbcli_vars.items():
                         # don't print tokens/keys to the terminal
-                        if any(s in key for s in ("TOKEN", "KEY", "SECRET", "PASSWORD")):
+                        if any(s in key.upper() for s in ("TOKEN", "KEY", "SECRET", "PASSWORD")):
                             val = "***"
                         print(f"\t{key}: {val}")
                     print()

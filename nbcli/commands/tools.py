@@ -1,6 +1,6 @@
 """Define Classes and Functions for use by commands."""
 
-from nbcli.core.utils import ResMgr, app_model_by_loc
+from nbcli.core.utils import ResMgr, app_model_by_loc, assign_write_value, is_write_path
 
 
 class NbArgs:
@@ -50,6 +50,9 @@ class NbArgs:
 
     def update(self, key, value):
         """Add key value to self.kwargs, adding/converting value to list if needed."""
+        if self.action in ("post", "patch") and is_write_path(key):
+            assign_write_value(self.kwargs, key, value, self.action)
+            return
         if key in self.kwargs:
             if isinstance(self.kwargs[key], list):
                 self.kwargs[key].append(value)
@@ -58,34 +61,71 @@ class NbArgs:
         else:
             self.kwargs[key] = value
 
+    def _resolve_tilde_group(self, resol, constraint_items, action, require_unique):
+        """Resolve one tilde-separated group and return its reply items."""
+        reply_items = list()
+        results = list()
+        first_kwargs = None
+
+        for res in resol.split("~"):
+            constraints = NbArgs(self._nb, action=self.action, model=self._model_res)
+            constraints.proc(*constraint_items)
+            nba = NbArgs(self._nb, action=action, model=self._model_res)
+            ret = nba.resolve(*res.split(":", 1), kwargs=constraints.kwargs)
+            if not ret:
+                self.failed = True
+                return None
+
+            result = ret[1]
+            if not result:
+                self._logger.warning("Could not resolve '%s'", res)
+                continue
+
+            if first_kwargs is None:
+                first_kwargs = nba.kwargs
+            reply_items += list(nba.kwargs.items())
+            results += result
+
+        if not results:
+            self.failed = True
+            return None
+
+        if require_unique:
+            unique = {getattr(obj, "id", None) or id(obj) for obj in results}
+            if len(unique) != 1:
+                self.failed = True
+                self._logger.warning(
+                    "Could not resolve '%s' unambiguously (%s matches)", resol, len(unique)
+                )
+                return None
+            reply_items = list(first_kwargs.items())
+
+        return reply_items
+
+    def _proc_res_string(self, res_string):
+        """Process string as auto-resolve argument."""
+        args = list()
+        parts = list(reversed(res_string.split("::")))
+        for index, resol in enumerate(parts):
+            final = index == len(parts) - 1
+            action = self.action if final else "get"
+            require_unique = self.action in ("post", "patch") and final
+            args = self._resolve_tilde_group(resol, args, action, require_unique)
+            if args is None:
+                return
+        for arg in args:
+            self.update(*arg)
+
     def string(self, string):
         """Process raw string, convert to kwarg, or resolve if needed."""
 
         def proc_kw_string(kw_string):
             """Process string as a keyword argument."""
-            kv = string.split("=", 1)
-            if (len(kv) == 2) and (len(kv[0]) > 0) and (len(kv[1]) > 0):
+            kv = kw_string.split("=", 1)
+            if (len(kv) == 2) and (len(kv[0]) > 0):
                 self.update(kv[0], kv[1])
             else:
                 self._logger.warning("Could not process '%s'", string)
-
-        def proc_res_string(res_string):
-            """Process string as auto-resolve argument."""
-            args = list()
-            for resol in reversed(string.split("::")):
-                al = list()
-                for res in resol.split("~"):
-                    nba = NbArgs(self._nb, action=self.action, model=self._model_res)
-                    nba.proc(*args)
-                    ret = nba.resolve(*res.split(":", 1), kwargs=nba.kwargs)
-                    if not ret or not ret[1]:
-                        self.failed = True
-                        self._logger.warning("Could not resolve '%s'", res)
-                        return
-                    al += list(nba.kwargs.items())
-                args = al
-            for arg in args:
-                self.update(*arg)
 
         if "=" in string and ":" in string:
             if string.find("=") < string.find(":"):
@@ -94,7 +134,7 @@ class NbArgs:
                 proc_kw_string(string)
             else:
                 # Process the string as a res_arg
-                proc_res_string(string)
+                self._proc_res_string(string)
         elif ":" in string:
             head = string.split(":", 1)[0].split("~", 1)[0]
             mres = self._model_res
@@ -103,7 +143,7 @@ class NbArgs:
                 # 'role:vip' means role=vip, not a reference lookup
                 self.update(head, string.split(":", 1)[1])
             elif (mres is not None and mres.get(head)) or self._nb.nbcli.rm.get(head):
-                proc_res_string(string)
+                self._proc_res_string(string)
             else:
                 # ':'-containing value not starting with a known model
                 # (e.g. an IPv6 address) - treat as a plain argument
@@ -126,7 +166,7 @@ class NbArgs:
             attr = rep[1]
             if isinstance(attr, str) and attr.startswith("~") and attr.endswith("~"):
                 value = attr.strip("~")
-                for obj in result:
+                for _obj in result:
                     replyl.append((rep[0], value))
             else:
                 for obj in result:
@@ -144,7 +184,13 @@ class NbArgs:
 
         ep = app_model_by_loc(self._nb, res.model)
 
-        nba = NbArgs(self._nb, kwargs=kwargs, model=res)
+        query_kwargs = None
+        if kwargs is not None:
+            query_kwargs = {
+                key: list(value) if isinstance(value, list) else value
+                for key, value in kwargs.items()
+            }
+        nba = NbArgs(self._nb, kwargs=query_kwargs, model=res)
         nba.proc(*args)
         for arg in nba.args:
             nba.update(res.lookup, arg)
@@ -159,7 +205,6 @@ class NbArgs:
 
         if not result:
             self.failed = True
-
         self.apply_res(result, res)
 
         return nba, result

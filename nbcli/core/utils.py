@@ -6,6 +6,7 @@ from ipaddress import ip_interface
 import json
 import logging
 import os
+import re
 from itertools import islice
 from pathlib import Path
 from pynetbox.core.endpoint import Endpoint
@@ -99,6 +100,113 @@ class ResMgr:
                 return res
         return None
 
+    def get_endpoint(self, string):
+        """Return the unique Resolve object whose endpoint basename matches."""
+        matches = [res for res in self if res.model.rsplit(".", 1)[-1] == string]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+
+def options_action_fields(options):
+    """Return writable field metadata from a NetBox OPTIONS response."""
+    actions = options.get("actions", {}) if isinstance(options, dict) else {}
+    if not isinstance(actions, dict):
+        return None
+
+    for verb in ("POST", "PUT", "PATCH"):
+        fields = actions.get(verb)
+        if isinstance(fields, dict) and fields:
+            if set(fields.keys()) == {"body"} and isinstance(fields.get("body"), dict):
+                fields = fields["body"]
+            return fields
+    return None
+
+
+_WRITE_PATH_PART = re.compile(r"^([^\[\]]+)(?:\[(\d+)\])?$")
+
+
+def _write_path_parts(part):
+    """Split one write-path segment into its field name and optional list index."""
+    match = _WRITE_PATH_PART.match(part)
+    if not match:
+        raise ValueError(f"Invalid write path segment: {part!r}")
+    name, index = match.groups()
+    return name, int(index) if index is not None else None
+
+
+def is_write_path(key):
+    """Return whether key uses nested write-path syntax."""
+    return isinstance(key, str) and ("." in key or "[" in key)
+
+
+def set_write_path(mapping, path, value):
+    """Set value in mapping using dotted/indexed write-path syntax.
+
+    Paths such as 'a_terminations[0].object_id' build the nested list/dict
+    structure expected by modern NetBox writable fields.
+    """
+    parts = path.split(".")
+    target = mapping
+    for position, part in enumerate(parts):
+        name, index = _write_path_parts(part)
+        final = position == len(parts) - 1
+
+        if index is None:
+            if final:
+                target[name] = value
+                return
+            child = target.get(name)
+            if not isinstance(child, dict):
+                child = {}
+                target[name] = child
+            target = child
+            continue
+
+        items = target.get(name)
+        if not isinstance(items, list):
+            items = []
+            target[name] = items
+        while len(items) <= index:
+            items.append({})
+
+        if final:
+            items[index] = value
+            return
+        child = items[index]
+        if not isinstance(child, dict):
+            child = {}
+            items[index] = child
+        target = child
+
+
+def assign_write_value(mapping, key, value, action):
+    """Assign a write argument, expanding nested write paths for post/patch."""
+    if action in ("post", "patch") and is_write_path(key):
+        set_write_path(mapping, key, value)
+    else:
+        mapping[key] = value
+
+
+SENSITIVE_KEY_PARTS = ("token", "key", "secret", "password")
+
+
+def redact_sensitive(value):
+    """Return a copy of value with sensitive mapping values replaced."""
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            if isinstance(key, str) and any(part in key.casefold() for part in SENSITIVE_KEY_PARTS):
+                redacted[key] = "***"
+            else:
+                redacted[key] = redact_sensitive(item)
+        return redacted
+    if isinstance(value, list):
+        return [redact_sensitive(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_sensitive(item) for item in value)
+    return value
+
 
 def view_name(obj):
     """Generate view name based on class, url, or endpoint url."""
@@ -115,10 +223,16 @@ def view_name(obj):
 
 def rend_table(table):
     """Convert 2D array into printable string."""
+    if not table or not table[0]:
+        return ""
+
+    def cell_text(value):
+        return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
     # get max width for each column
     colw = list()
     for col in range(len(table[0])):
-        colw.append(max(len(str(row[col])) for row in table if col < len(row)))
+        colw.append(max(len(cell_text(row[col])) for row in table if col < len(row)))
 
     # build template based on max with for each column
     template = ""
@@ -128,7 +242,7 @@ def rend_table(table):
 
     return "\n".join(
         # pad short rows and truncate long ones to the header width
-        template.format(*([str(c) for c in row] + [""] * len(colw))[: len(colw)]).strip()
+        template.format(*([cell_text(c) for c in row] + [""] * len(colw))[: len(colw)]).strip()
         for row in table
     )
 
@@ -196,15 +310,24 @@ def app_model_by_loc(api, loc):
 
 
 def is_list_of_records(result):
-    """Determine if list only contains pynetbox Records of the same type."""
+    """Determine if list only contains pynetbox Records of the same model."""
+
+    def model_key(record):
+        try:
+            return app_model_loc(record)
+        except (AttributeError, AssertionError):
+            endpoint = getattr(record, "endpoint", None)
+            return getattr(record, "url", None) or getattr(endpoint, "url", None) or type(record)
+
     if isinstance(result, list) and (len(result) > 0):
         # check all entries are an instance of Record
         rc = [isinstance(e, Record) for e in result].count(True) == len(result)
 
-        # check all entries are the same type
+        # check all entries are the same Python type and NetBox model
         tc = len(set(type(e) for e in result)) == 1
+        mc = len({model_key(e) for e in result}) == 1
 
-        return rc and tc
+        return rc and tc and mc
 
     else:
         return False
@@ -276,10 +399,20 @@ def sort_records(records, fields):
     'vlan.vid', 'tags:0'). A leading '-' sorts that field descending. Multiple
     fields are applied left to right as primary, secondary, ... sort keys.
     """
+    missing_key = smart_key(None)
     for spec in reversed(fields or []):
         if not spec:
             continue
         reverse = spec.startswith("-")
         field = spec[1:] if reverse else spec
-        records.sort(key=lambda r: smart_key(getter(r, field)), reverse=reverse)
+        valued = []
+        missing = []
+        for record in records:
+            key = smart_key(getter(record, field))
+            if key == missing_key:
+                missing.append(record)
+            else:
+                valued.append((key, record))
+        valued.sort(key=lambda item: item[0], reverse=reverse)
+        records[:] = [record for _, record in valued] + missing
     return records

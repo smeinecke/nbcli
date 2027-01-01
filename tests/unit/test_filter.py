@@ -1,5 +1,7 @@
 """Unit tests for the filter subcommand."""
 
+import argparse
+import io
 import logging
 import types
 from importlib.resources import files
@@ -9,7 +11,7 @@ import yaml
 from pynetbox.core.query import Request
 from pynetbox.core.response import Record, RecordSet
 
-from nbcli.commands.filter import Filter
+from nbcli.commands.filter import Filter, FilterSubCommand
 from nbcli.core.utils import ResMgr
 
 _RESDICT = yaml.safe_load((files("nbcli.core") / "resolve_reference.yml").read_text())
@@ -103,6 +105,142 @@ def test_update_yes_skips_prompt():
     assert "Updated!" in f.result
 
 
+
+
+def test_update_choice_labels_normalize_to_api_values():
+    """Display labels round-trip through '--ud' just as they do through create."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.choices.return_value = {"role": [{"value": "vip", "display_name": "VIP"}]}
+    obj = MagicMock(spec=Record)
+    obj.id = 1
+    ep.filter.return_value = [obj]
+
+    Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        ud=["role=VIP"],
+        yes=True,
+    )
+
+    obj.update.assert_called_once_with({"role": "vip"})
+
+
+def test_update_aborts_when_an_update_reference_cannot_resolve():
+    """A failed auto-resolve must not apply the remaining partial update."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    obj = MagicMock(spec=Record)
+    obj.id = 1
+    ep.filter.return_value = [obj]
+    nb.tenancy.tenants.filter.return_value = []
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        ud=["description=partial", "tenant:missing"],
+        yes=True,
+    )
+
+    obj.update.assert_not_called()
+    assert "Aborting" in f.result
+
+
+
+
+def test_update_aborts_when_an_update_reference_is_ambiguous():
+    """A multi-match reference must not become an invalid list in PATCH data."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    obj = MagicMock(spec=Record)
+    obj.id = 1
+    ep.filter.return_value = [obj]
+    tenant1 = MagicMock(name="tenant-one")
+    tenant1.id = 1
+    tenant2 = MagicMock(name="tenant-two")
+    tenant2.id = 2
+    nb.tenancy.tenants.filter.return_value = [tenant1, tenant2]
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        ud=["tenant:shared-name"],
+        yes=True,
+    )
+
+    obj.update.assert_not_called()
+    assert "Aborting" in f.result
+
+
+def test_update_aborts_on_positional_update_argument():
+    """Plain positional strings are meaningless update input and must not be ignored."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    obj = MagicMock(spec=Record)
+    obj.id = 1
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        ud=["not-a-kwarg"],
+        yes=True,
+    )
+
+    obj.update.assert_not_called()
+    assert "Aborting" in f.result
+
+
+
+
+def test_disable_limit_does_not_require_count_query():
+    """'--dl' must not fail on an unnecessary supplementary count query."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.count.side_effect = RuntimeError("count unavailable")
+    ep.filter.return_value = _record_set(ep)
+
+    f = Filter(nb, "device", logging.getLogger("nbcli.test"), args=[], dl=True)
+
+    ep.count.assert_not_called()
+    assert f.result == []
+
+
+
+
+def test_count_failure_still_returns_limited_filter_results():
+    """The supplementary count query must not make otherwise usable results vanish."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    response = MagicMock(name="response")
+    response.status_code = 500
+    response.reason = "Server Error"
+    response.url = "http://netbox.example/api/dcim/devices/"
+    response.text = "error"
+    response.request.body = None
+    response.json.side_effect = ValueError("not json")
+    from pynetbox.core.query import RequestError
+
+    ep.count.side_effect = RequestError(response)
+    ep.filter.return_value = _record_set(ep)
+
+    f = Filter(nb, "device", logging.getLogger("nbcli.test"), args=[])
+
+    assert f.result == []
+
+
 def test_filter_role_arg_scoped_to_model():
     """'role:vip' on addresses stays a literal kwarg (ipam.roles untouched)."""
     nb = _netbox()
@@ -114,3 +252,294 @@ def test_filter_role_arg_scoped_to_model():
 
     nb.ipam.roles.filter.assert_not_called()
     ep.filter.assert_called_once_with(role="vip")
+
+
+def test_count_zero_is_printed(capsys, monkeypatch):
+    """'filter --count' must print a real zero count instead of only warning."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    cmd = FilterSubCommand(subparsers)
+    cmd.args = parser.parse_args(["filter", "device", "--count"])
+    cmd.netbox = _netbox()
+    cmd.logger = logging.getLogger("nbcli.test")
+    cmd.nbprint = lambda result, cols=None: print(result)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    fake_filter = MagicMock()
+    fake_filter.result = 0
+    fake_filter.action_failed = False
+    with patch("nbcli.commands.filter.Filter", return_value=fake_filter):
+        cmd.run()
+
+    assert capsys.readouterr().out == "0\n"
+
+
+def test_detail_endpoint_dict_result_is_not_mangled():
+    """A mapping returned by a detail endpoint is one result, not a list of keys."""
+    nb = _netbox()
+    ep = nb.ipam.prefixes
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "prefix": "10.0.0.0/24"}, None, None)
+    detail = MagicMock()
+    detail.list.return_value = {"available": 3}
+    obj.available_ips = detail
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb, "prefix", logging.getLogger("nbcli.test"), args=["10.0.0.0/24"], de=["available_ips"]
+    )
+
+    detail.list.assert_called_once_with()
+    assert f.result == [{"available": 3}]
+
+
+def test_detail_endpoint_iterable_result_is_expanded():
+    """Generator/iterator detail results keep their existing expand semantics."""
+    nb = _netbox()
+    ep = nb.ipam.prefixes
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "prefix": "10.0.0.0/24"}, None, None)
+    detail = MagicMock()
+    detail.list.return_value = iter([{"address": "10.0.0.1/24"}, {"address": "10.0.0.2/24"}])
+    obj.available_ips = detail
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb, "prefix", logging.getLogger("nbcli.test"), args=["10.0.0.0/24"], de=["available_ips"]
+    )
+
+    assert f.result == [{"address": "10.0.0.1/24"}, {"address": "10.0.0.2/24"}]
+
+
+
+
+def test_detail_endpoint_aborts_on_positional_argument():
+    """Positional detail-endpoint input is meaningless and must not be ignored."""
+    nb = _netbox()
+    ep = nb.ipam.prefixes
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "prefix": "10.0.0.0/24"}, None, None)
+    detail = MagicMock()
+    detail.list.return_value = {"available": 3}
+    obj.available_ips = detail
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb,
+        "prefix",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.0/24"],
+        de=["available_ips", "not-a-kwarg"],
+    )
+
+    detail.list.assert_not_called()
+    assert "Aborting" in f.result
+
+
+def test_update_and_detail_endpoint_require_arguments():
+    """'--ud' and '--de' must not silently degenerate into a plain filter."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    FilterSubCommand(subparsers)
+
+    for argv in (["filter", "device", "--ud"], ["filter", "device", "--de"]):
+        try:
+            parser.parse_args(argv)
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(f"{argv} unexpectedly parsed")
+
+
+def test_cols_requires_at_least_one_column():
+    """A bare '--cols' flag is a usage error rather than a silent no-op."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    FilterSubCommand(subparsers)
+
+    try:
+        parser.parse_args(["filter", "device", "--cols"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("bare --cols unexpectedly parsed")
+
+
+def test_repeated_sort_options_accumulate_fields():
+    """Repeating '--sort' keeps mixed ascending and descending fields."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    FilterSubCommand(subparsers)
+
+    args = parser.parse_args(
+        ["filter", "device", "--sort", "name", "rack", "--sort=-address"]
+    )
+
+    assert args.sort == ["name", "rack", "-address"]
+
+
+def test_repeated_list_options_accumulate_values():
+    """Repeating list-valued options must not silently discard earlier values."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    FilterSubCommand(subparsers)
+
+    args = parser.parse_args(
+        [
+            "filter",
+            "device",
+            "--cols",
+            "name",
+            "--cols",
+            "rack",
+            "--ud",
+            "status=active",
+            "--ud",
+            "description=x",
+        ]
+    )
+
+    assert args.cols == ["name", "rack"]
+    assert args.ud == ["status=active", "description=x"]
+
+
+def test_filter_choice_labels_normalize_to_api_values():
+    """Display labels round-trip through filter arguments just as through writes."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 0
+    ep.choices.return_value = {"role": [{"value": "vip", "display_name": "VIP"}]}
+    ep.filter.return_value = _record_set(ep)
+
+    Filter(nb, "address", logging.getLogger("nbcli.test"), args=["role=VIP"])
+
+    ep.filter.assert_called_once_with(role="vip")
+
+
+def test_update_eof_abort_is_marked_as_action_failure():
+    """An aborted noninteractive update must be visible as a failed action."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = [Record({"id": 1, "address": "10.0.0.1/24"}, None, None)]
+
+    with patch("builtins.input", side_effect=EOFError):
+        f = Filter(nb, "address", logging.getLogger("nbcli.test"), ud=["role=vip"])
+
+    assert f.action_failed is True
+
+
+def test_positional_update_abort_is_marked_as_action_failure():
+    """Invalid update input must be visible as a failed action."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = [Record({"id": 1, "address": "10.0.0.1/24"}, None, None)]
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        ud=["positional"],
+        yes=True,
+    )
+
+    assert f.action_failed is True
+
+
+def test_filter_command_exits_nonzero_when_action_aborted(monkeypatch):
+    """The CLI exit status must reflect an aborted destructive/update action."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    cmd = FilterSubCommand(subparsers)
+    cmd.args = parser.parse_args(["filter", "device", "--ud", "status=active"])
+    cmd.netbox = _netbox()
+    cmd.logger = logging.getLogger("nbcli.test")
+    cmd.nbprint = lambda result, cols=None: None
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    fake_filter = MagicMock()
+    fake_filter.result = "Aborting! Could not resolve update arguments."
+    fake_filter.action_failed = True
+    with patch("nbcli.commands.filter.Filter", return_value=fake_filter):
+        try:
+            cmd.run()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("aborted action unexpectedly exited successfully")
+
+
+def test_detail_plain_attribute_result_is_returned():
+    """Some modern pynetbox record attributes are plain data, not DetailEndpoints."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "name": "device-1"}, None, None)
+    obj.config_context = {"env": "prod"}
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb, "device", logging.getLogger("nbcli.test"), args=["device-1"], de=["config_context"]
+    )
+
+    assert f.result == [{"env": "prod"}]
+
+
+def test_detail_hyphenated_name_resolves_underscore_attribute():
+    """API detail names commonly use hyphens where pynetbox attributes use underscores."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "name": "device-1"}, None, None)
+    obj.config_context = {"env": "prod"}
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb, "device", logging.getLogger("nbcli.test"), args=["device-1"], de=["config-context"]
+    )
+
+    assert f.result == [{"env": "prod"}]
+
+
+def test_delete_returning_false_is_action_failure():
+    """A failed object deletion must make the command fail."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "name": "device-1"}, None, None)
+    obj.delete = lambda: False
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb,
+        "device",
+        logging.getLogger("nbcli.test"),
+        args=["device-1"],
+        delete=True,
+        yes=True,
+    )
+
+    assert "Error deleting" in f.result
+    assert f.action_failed
+
+
+def test_detail_plain_attribute_rejects_query_kwargs():
+    """Query kwargs cannot be applied to plain embedded record data."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "name": "device-1"}, None, None)
+    obj.config_context = {"env": "prod"}
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb,
+        "device",
+        logging.getLogger("nbcli.test"),
+        args=["device-1"],
+        de=["config_context", "env=prod"],
+    )
+
+    assert f.action_failed
+    assert "queryable detail endpoint" in f.result

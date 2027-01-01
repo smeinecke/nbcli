@@ -1,8 +1,11 @@
 """Unit tests for nbcli.core.ipam helpers."""
 
 import ipaddress
+from unittest.mock import MagicMock
 
-from nbcli.core.ipam import find_free_blocks, free_hosts, make_block
+import pytest
+
+from nbcli.core.ipam import find_free_blocks, free_hosts, is_usable_host, make_block, resolve_prefix
 
 
 def test_find_free_blocks_all_free():
@@ -46,3 +49,28 @@ def test_make_block_size():
         "end": "192.168.1.12",
         "size": 3,
     }
+
+
+def test_is_usable_host_ipv6_matches_hosts_semantics():
+    """IPv6 has no broadcast address; only the subnet-router anycast is excluded."""
+    network = ipaddress.ip_network("2001:db8::/126")
+    assert not is_usable_host(network, ipaddress.ip_address("2001:db8::"))
+    assert is_usable_host(network, ipaddress.ip_address("2001:db8::1"))
+    assert is_usable_host(network, ipaddress.ip_address("2001:db8::3"))
+
+
+def test_is_usable_host_point_to_point_prefixes():
+    """/31 and /127 point-to-point networks have no unusable host addresses."""
+    v4 = ipaddress.ip_network("192.0.2.0/31")
+    v6 = ipaddress.ip_network("2001:db8::/127")
+    assert all(is_usable_host(v4, addr) for addr in v4)
+    assert all(is_usable_host(v6, addr) for addr in v6)
+
+
+def test_resolve_prefix_rejects_ambiguous_matches():
+    """The same prefix may exist in multiple VRFs; never pick one arbitrarily."""
+    netbox = MagicMock(name="netbox")
+    netbox.ipam.prefixes.filter.return_value = [MagicMock(id=1), MagicMock(id=2)]
+
+    with pytest.raises(ValueError, match="Multiple prefixes"):
+        resolve_prefix(netbox, ipaddress.ip_network("192.0.2.0/24"))

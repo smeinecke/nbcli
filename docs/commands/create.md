@@ -42,11 +42,17 @@ address:
   status: active
 ```
 
+YAML documents and object entries must be mappings. Duplicate keys in the same
+mapping are rejected instead of silently overwriting earlier data.
+
 A field whose value is another object's lookup value is resolved to that
 object automatically (`site: DC 1` on a device resolves to the site named
 "DC 1"). Resolution is scoped to the object's model — `role` on a `device`
 or `virtual_machine` looks up `dcim.device_roles`, on a `rack`
-`dcim.rack_roles`, on a `prefix` or `vlan` `ipam.roles`.
+`dcim.rack_roles`, on a `prefix` or `vlan` `ipam.roles`. A lookup value that
+matches multiple objects is not guessed; the reference is skipped and a warning
+is printed. Numeric reference values are treated as already-known object IDs
+(`site: 7`), so no lookup query is needed.
 
 A field that names the object's own model — `address` on an
 `address`, `prefix` on a `prefix` — is always treated as a literal value,

@@ -69,7 +69,7 @@ prefix:10.0.2.0/24:
 Here the nested address existence-check filters by `parent=<prefix>` (the
 valid `ip_addresses` filter contributed by `resolve_reference.yml`).
 
-Appending `^` to a model key (`model:lookup^:`) skips the parent args in the
+Appending `^` to a model key (`model:lookup^`) skips the parent args in the
 existence lookup while still applying them to create/update — an escape
 hatch for cases where the parent's reply fields are not valid filter
 parameters on the child endpoint.
