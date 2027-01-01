@@ -8,6 +8,7 @@ import types
 from importlib.resources import files
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 from pynetbox.core.query import Request
 from pynetbox.core.response import Record, RecordSet
@@ -646,3 +647,331 @@ def test_filter_validation_error_json_exit_code(monkeypatch, capsys):
     assert payload["errors"][0]["type"] == "filter_validation_error"
     assert payload["errors"][0]["exit_code"] == 7
     assert payload["errors"][0]["details"]["invalid_filters"] == ["bogus"]
+
+
+def _address_records(*addrs):
+    """Build real Record objects whose delete() succeeds."""
+    records = []
+    for i, a in enumerate(addrs):
+        obj = Record({"id": i + 1, "address": a}, None, None)
+        obj.delete = lambda: True
+        records.append(obj)
+    return records
+
+
+def test_update_dry_run_records_would_update():
+    """--ud --dry-run diffs each object without calling update()."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "address": "10.0.0.1/24", "description": "old"}, None, None)
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        ud=["description=new"],
+        dry_run=True,
+    )
+
+    assert f.action_failed is False
+    op = f.operations.operations[0]
+    assert op["action"] == "would_update"
+    assert op["diff"] == {"description": {"current": "old", "new": "new"}}
+
+
+def test_update_dry_run_would_unchanged():
+    """--ud --dry-run reports would_unchanged when values already match."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    obj = Record({"id": 1, "address": "10.0.0.1/24", "description": "same"}, None, None)
+    ep.filter.return_value = [obj]
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        ud=["description=same"],
+        dry_run=True,
+    )
+
+    assert f.operations.operations[0]["action"] == "would_unchanged"
+
+
+def test_delete_dry_run_records_would_delete():
+    """-D --dry-run records would_delete without prompting or deleting."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    obj = MagicMock(spec=Record)
+    obj.id = 1
+    ep.filter.return_value = [obj]
+
+    with patch("builtins.input", side_effect=AssertionError("prompt must not run")):
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+            dry_run=True,
+        )
+
+    assert f.action_failed is False
+    assert f.operations.operations[0]["action"] == "would_delete"
+    obj.delete.assert_not_called()
+
+
+def test_delete_without_narrowing_args_requires_allow_all():
+    """A mutation with zero filter args aborts as guard_failed."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=[],
+        delete=True,
+        yes=True,
+    )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "guard_failed"
+    assert f.failure_exit == 5
+    assert "allow-all" in f.failure_message
+
+
+def test_delete_allow_all_permits_empty_filter():
+    """--allow-all lets an unfiltered mutation proceed."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=[],
+        delete=True,
+        yes=True,
+        allow_all=True,
+    )
+
+    assert f.action_failed is False
+    assert f.operations.operations[0]["action"] == "deleted"
+
+
+def test_max_objects_guard_aborts():
+    """--max-objects aborts when the affected set is larger."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = _address_records("10.0.0.1/24", "10.0.0.2/24", "10.0.0.3/24")
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.0/24"],
+        delete=True,
+        yes=True,
+        max_objects=2,
+    )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "guard_failed"
+    assert "3 objects match" in f.failure_message
+
+
+def test_expect_count_guard_aborts():
+    """--expect-count aborts when the affected set size differs."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = _address_records("10.0.0.1/24", "10.0.0.2/24")
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.0/24"],
+        delete=True,
+        yes=True,
+        expect_count=3,
+    )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "guard_failed"
+    assert "expected 3" in f.failure_message
+
+
+def test_expect_count_guard_passes_on_match():
+    """--expect-count proceeds when the affected count matches."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = _address_records("10.0.0.1/24", "10.0.0.2/24")
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.0/24"],
+        delete=True,
+        yes=True,
+        expect_count=2,
+    )
+
+    assert f.action_failed is False
+    assert f.operations.summary["deleted"] == 2
+
+
+def test_non_interactive_requires_yes():
+    """Non-interactive mutations fail fast instead of prompting."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    with patch("builtins.input", side_effect=AssertionError("prompt must not run")):
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+            non_interactive=True,
+        )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "confirmation_required"
+    assert f.failure_exit == 2
+    assert "yes" in f.failure_message
+
+
+def test_non_interactive_with_yes_proceeds():
+    """-y satisfies non-interactive mode."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["10.0.0.1"],
+        delete=True,
+        yes=True,
+        non_interactive=True,
+    )
+
+    assert f.action_failed is False
+    assert f.operations.summary["deleted"] == 1
+
+
+def test_filter_command_dry_run_json(monkeypatch, capsys):
+    """filter --ud --dry-run --json emits would_update ops and dry_run marker."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    args = parser.parse_args(
+        ["filter", "address", "10.0.0.1", "--ud", "description=new", "--dry-run", "--json"]
+    )
+    netbox = _netbox()
+    obj = Record({"id": 1, "address": "10.0.0.1/24", "description": "old"}, None, None)
+    netbox.ipam.ip_addresses.count.return_value = 1
+    netbox.ipam.ip_addresses.filter.return_value = [obj]
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["dry_run"] is True
+    op = payload["data"]["operations"][0]
+    assert op["action"] == "would_update"
+    assert op["diff"]["description"] == {"current": "old", "new": "new"}
+
+
+def test_filter_command_guards_require_mutation(monkeypatch):
+    """Guard flags without a mutation are invalid input (exit 2)."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    netbox = _netbox()
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    command.netbox = netbox
+    command.logger = logging.getLogger("nbcli.test")
+    for extra in (["--expect-count", "1"], ["--max-objects", "1"], ["--allow-all"], ["--dry-run"]):
+        args = parser.parse_args(["filter", "device", "web"] + extra)
+        command.args = args
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
+        assert excinfo.value.code == 2
+
+
+def test_filter_command_read_only_blocks_mutation(monkeypatch):
+    """nbcli.read_only config blocks filter mutations with exit 5."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    args = parser.parse_args(["filter", "device", "web", "-D", "-y"])
+    netbox = _netbox()
+    netbox.nbcli.conf.nbcli = {"read_only": True}
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    command.args = args
+    command.netbox = netbox
+    command.logger = logging.getLogger("nbcli.test")
+
+    with pytest.raises(SystemExit) as excinfo:
+        command.run()
+
+    assert excinfo.value.code == 5
+
+
+def test_filter_command_read_only_allows_dry_run(monkeypatch, capsys):
+    """read_only still permits --dry-run mutations (no writes)."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    args = parser.parse_args(
+        ["filter", "address", "10.0.0.1", "-D", "--dry-run", "--json"]
+    )
+    netbox = _netbox()
+    netbox.nbcli.conf.nbcli = {"read_only": True}
+    netbox.ipam.ip_addresses.count.return_value = 1
+    netbox.ipam.ip_addresses.filter.return_value = _address_records("10.0.0.1/24")
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["operations"][0]["action"] == "would_delete"
+
+
+def test_filter_command_non_interactive_flag(monkeypatch):
+    """--non-interactive on the command line fails unconfirmed mutations."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    args = parser.parse_args(["filter", "address", "10.0.0.1", "-D", "--non-interactive"])
+    netbox = _netbox()
+    netbox.ipam.ip_addresses.count.return_value = 1
+    netbox.ipam.ip_addresses.filter.return_value = _address_records("10.0.0.1/24")
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    with pytest.raises(SystemExit) as excinfo:
+        command._pre_run_(args)
+
+    assert excinfo.value.code == 2

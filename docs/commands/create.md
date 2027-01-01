@@ -115,3 +115,23 @@ shape: `data.operations` lists every object action
 If a document fails mid-sequence, the error document's `data` contains the
 already-recorded operations and the exit code is `6` (partial failure) when at
 least one mutation completed. See [Exit Codes](../reference/exit-codes.md).
+
+### --dry-run
+
+`--dry-run` resolves references and decides create/update/unchanged for every
+object without writing anything:
+
+```
+$ nbcli create objects.yml --dry-run --json
+```
+
+In the [mutation shape](../reference/machine-output.md) the operations carry
+`would_create`, `would_update`, or `would_unchanged` actions, `data.dry_run`
+is `true`, `would_update` entries include a per-field `diff`
+(`{field: {current, new}}` on resolved values), and `would_create` entries
+include the resolved write payload under `resolved`. Objects nested under a
+`would_create` parent are marked `"parent_resolution": "pending"` because the
+parent id only exists after apply.
+
+`--dry-run` also works while `nbcli.read_only` is enabled, making it the
+safe preview for protected instances.

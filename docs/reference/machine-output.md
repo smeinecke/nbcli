@@ -54,7 +54,7 @@ On failure, `data` may contain partial results collected before the error.
 
 ## Mutation shape
 
-`create`, `filter --ud`, `filter -D`, `ipclaim`:
+`create`, `filter --ud`, `filter -D`, `ipclaim`, `prefixclaim`:
 
 ```json
 {
@@ -79,6 +79,22 @@ On failure, `data` may contain partial results collected before the error.
 Operations carry identity only — write payloads are never echoed, so secrets
 cannot leak into output. On a mid-sequence failure the error document's `data`
 contains the already-recorded operations.
+
+### Dry-run
+
+`create --dry-run` and `filter -D|--ud --dry-run` produce the same mutation
+shape without writing anything:
+
+- `data.dry_run` is `true`.
+- Actions become `would_create`, `would_update`, `would_unchanged`, or
+  `would_delete`; `data.summary` counts them under those keys.
+- `would_update` operations include `diff`:
+  `{field: {"current": <normalized current>, "new": <requested>}}` — resolved
+  ids and choice values compare correctly on both sides.
+- `would_create` operations include `resolved`: the (redacted) resolved write
+  payload that would be sent.
+- Objects nested under a `would_create` parent carry
+  `"parent_resolution": "pending"` — the parent's id only exists after apply.
 
 ## Failure example
 

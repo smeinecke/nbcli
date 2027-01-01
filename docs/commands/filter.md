@@ -267,6 +267,36 @@ db-1 (5) Deleted!
 db-2 (6) Deleted!
 ```
 
+### Dry-run and mutation guards
+
+`--dry-run` turns `-D`/`--ud` into a plan: every object is reported as
+`would_delete`, `would_update` (with a per-field `diff` of `current`/`new`
+values), or `would_unchanged`, and nothing is written or prompted:
+
+```
+$ nbcli filter device db --ud status=deprecated --dry-run
+db-1 (5) Would be updated.
+db-2 (6) Would be updated.
+```
+
+Guards stop a mutation before it touches objects:
+
+- `--max-objects N` - abort if more than N objects would be affected.
+- `--expect-count N` - abort unless exactly N objects would be affected.
+- `--allow-all` - required when a mutation runs with **no** filter arguments
+  (which would affect every object of the endpoint).
+
+All guards also apply under `--dry-run`, so the full precondition chain can be
+validated safely. Guard failures exit `5` with error type `guard_failed`.
+Note that mutations act on the *limited* result set - the default
+`filter_limit` (50) caps how many objects a single mutation touches unless
+`--dl` is given.
+
+`--non-interactive` (or `nbcli.non_interactive` in the config) never prompts:
+mutations without `-y` fail with `confirmation_required`, exit `2`. Set
+`nbcli.read_only: true` to reject all writes (`read_only`, exit `5`); reads
+and `--dry-run` keep working.
+
 ## Detail Endpoint
 
 pynetbox [DetailEndpoint](https://pynetbox.readthedocs.io/en/latest/endpoint.html#pynetbox.core.endpoint.DetailEndpoint)

@@ -215,3 +215,110 @@ def test_create_json_operations_across_upserts(nbcli_env, tmp_path):
     s2 = p2["data"]["summary"]
     assert s2["unchanged"] + s2["updated"] == 1
     assert s2["created"] == 0
+
+
+def _api_post(path, payload):
+    """POST to the NetBox API with the test token and return decoded JSON."""
+    req = urllib.request.Request(
+        f"{NETBOX_URL}/api/{path}",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {NETBOX_TOKEN}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+def test_create_dry_run_writes_nothing(nbcli_env, tmp_path):
+    """create --dry-run reports would_create and leaves NetBox untouched."""
+    yml = tmp_path / "dryrun.yml"
+    yml.write_text("site:\n- name: DryRunOnlySite\n  slug: dryrun-only-site\n")
+
+    result = _run_nbcli(nbcli_env, "create", str(yml), "--dry-run", "--json")
+    data = json.loads(result.stdout)["data"]
+    assert data["dry_run"] is True
+    assert data["operations"][0]["action"] == "would_create"
+
+    check = _api_get("dcim/sites/", {"slug": "dryrun-only-site"})
+    assert check["count"] == 0
+
+
+def test_filter_update_dry_run_diffs_without_writing(nbcli_env):
+    """filter --ud --dry-run reports diffs and does not update the object."""
+    if _api_get("dcim/sites/", {"slug": "dryrun-filter-site"})["count"] == 0:
+        _api_post(
+            "dcim/sites/",
+            {"name": "DryRunFilterSite", "slug": "dryrun-filter-site", "description": "orig"},
+        )
+
+    result = _run_nbcli(
+        nbcli_env,
+        "filter", "site", "name=DryRunFilterSite",
+        "--ud", "description=changed", "--dry-run", "--json",
+    )
+    data = json.loads(result.stdout)["data"]
+    assert data["dry_run"] is True
+    assert data["operations"][0]["action"] == "would_update"
+    assert data["operations"][0]["diff"]["description"] == {
+        "current": "orig",
+        "new": "changed",
+    }
+
+    obj = _api_get("dcim/sites/", {"slug": "dryrun-filter-site"})["results"][0]
+    assert obj["description"] == "orig"
+
+
+def test_filter_mutation_guards(nbcli_env):
+    """--expect-count and --allow-all guard filter mutations."""
+    result = _run_nbcli(
+        nbcli_env,
+        "filter", "site", "name=DryRunFilterSite",
+        "-D", "-y", "--expect-count", "5", "--json", check=False,
+    )
+    assert result.returncode == 5
+    assert json.loads(result.stdout)["errors"][0]["type"] == "guard_failed"
+
+    # unfiltered delete requires --allow-all
+    result = _run_nbcli(nbcli_env, "filter", "site", "-D", "--json", check=False)
+    assert result.returncode == 5
+    assert json.loads(result.stdout)["errors"][0]["type"] == "guard_failed"
+
+
+def test_non_interactive_requires_yes(nbcli_env):
+    """--non-interactive fails unconfirmed mutations with exit 2."""
+    result = _run_nbcli(
+        nbcli_env,
+        "filter", "site", "name=DryRunFilterSite",
+        "-D", "--non-interactive", "--json", check=False,
+    )
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["errors"][0]["type"] == "confirmation_required"
+
+
+def test_read_only_blocks_writes(nbcli_env):
+    """NBCLI_NBCLI_READ_ONLY rejects writes but allows reads and dry-runs."""
+    env = dict(nbcli_env)
+    env["NBCLI_NBCLI_READ_ONLY"] = "true"
+
+    result = _run_nbcli(
+        env, "filter", "site", "name=DryRunFilterSite", "-D", "-y",
+        "--json", check=False,
+    )
+    assert result.returncode == 5
+    assert json.loads(result.stdout)["errors"][0]["type"] == "read_only"
+
+    # reads still work
+    result = _run_nbcli(env, "filter", "site", "name=DryRunFilterSite", "--json")
+    assert json.loads(result.stdout)["ok"] is True
+
+    # and so do dry-runs
+    result = _run_nbcli(
+        env, "filter", "site", "name=DryRunFilterSite",
+        "-D", "--dry-run", "--json",
+    )
+    assert json.loads(result.stdout)["data"]["operations"][0]["action"] == "would_delete"
+
+    # cleanup for other tests
+    _run_nbcli(nbcli_env, "filter", "site", "name=DryRunFilterSite", "-D", "-y")

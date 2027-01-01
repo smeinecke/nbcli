@@ -10,9 +10,22 @@ from nbcli.core.errors import (
     exception_metadata,
 )
 from nbcli.core.output import OperationCollector
-from nbcli.core.utils import app_model_by_loc, assign_write_value, redact_sensitive
+from nbcli.core.utils import (
+    app_model_by_loc,
+    assign_write_value,
+    diff_write_kwargs,
+    redact_sensitive,
+)
 from nbcli.commands.base import BaseSubCommand
 from nbcli.commands.tools import NbArgs
+
+
+class _PendingParent:
+    """Placeholder resolving every attribute to a 'pending' marker."""
+
+    def __getattr__(self, name):
+        """Return the pending marker for any attribute lookup."""
+        return "<pending>"
 
 
 class CreateYAMLLoader(yaml.SafeLoader):
@@ -45,19 +58,32 @@ def load_create_yaml(text):
 class Upsert:
     """Create and/or Update objects defined in dict."""
 
-    def __init__(self, netbox, logger, model, data, res=None, parent=None, operations=None):
+    def __init__(
+        self, netbox, logger, model, data, res=None, parent=None, operations=None, dry_run=False
+    ):
         """Initialize Upsert object."""
         assert (parent is None) or isinstance(parent, Upsert)
 
         if operations is None and parent is not None:
             operations = parent.operations
         operations = operations or OperationCollector()
+        if parent is not None:
+            dry_run = parent.dry_run
 
         if isinstance(data, list):
             for d in data:
                 if not isinstance(d, dict):
                     raise ValueError("non-mapping item for '%s': %r" % (model, d))
-                Upsert(netbox, logger, model, d, res=res, parent=parent, operations=operations)
+                Upsert(
+                    netbox,
+                    logger,
+                    model,
+                    d,
+                    res=res,
+                    parent=parent,
+                    operations=operations,
+                    dry_run=dry_run,
+                )
             return
 
         if not isinstance(data, dict):
@@ -69,6 +95,8 @@ class Upsert:
         self.data = data
         self.parent = parent
         self.operations = operations
+        self.dry_run = bool(dry_run)
+        self._parent_pending = False
         self.lookup = None
 
         self.res = res or netbox.nbcli.rm.get(self.model.split(":")[0].rstrip("^"))
@@ -101,8 +129,20 @@ class Upsert:
     def _add_parent_arg(self, args=None):
         """Apply parent reply fields to an NbArgs object exactly once."""
         if self.parent:
+            parent_obj = self.parent.obj
+            if parent_obj is None:
+                # The parent does not exist yet. For write args (args=None)
+                # substitute a pending placeholder so literal reply fields are
+                # still applied and derived fields show as '<pending>'.
+                # For lookup args (explicit NbArgs) scoping is impossible -
+                # the existence check runs unscoped instead.
+                if args is not None:
+                    self._parent_pending = True
+                    return
+                parent_obj = _PendingParent()
+                self._parent_pending = True
             target = self.args if args is None else args
-            target.apply_res([self.parent.obj], self._parent_res())
+            target.apply_res([parent_obj], self._parent_res())
 
     def _lookup_kwargs(self, scope_by_parent):
         """Build filter kwargs for this object's existence check."""
@@ -179,6 +219,10 @@ class Upsert:
             for key, value in self.data.items():
                 self.proc_data_items(key, value)
 
+            if self.dry_run:
+                self._dry_run_action()
+                return
+
             if self.obj:
                 self.logger.info(
                     "Updating %s with data: %s",
@@ -210,6 +254,37 @@ class Upsert:
                 error=exc,
             )
             raise
+
+    def _dry_run_action(self):
+        """Record the action that would be taken without writing."""
+        details = {}
+        if self.obj:
+            diff = diff_write_kwargs(self.obj, self.args.kwargs)
+            action = "would_update" if diff else "would_unchanged"
+            if diff:
+                details["diff"] = diff
+            self.logger.info(
+                "Would update %s with data: %s",
+                str(self.obj),
+                str(redact_sensitive(self.args.kwargs)),
+            )
+        else:
+            action = "would_create"
+            details["resolved"] = redact_sensitive(dict(self.args.kwargs))
+            self.logger.info(
+                "Would create %s with data: %s",
+                self.res.alias,
+                str(redact_sensitive(self.args.kwargs)),
+            )
+        if self._parent_pending:
+            details["parent_resolution"] = "pending"
+        self.operations.add(
+            self.res.model,
+            action,
+            obj=self.obj,
+            lookup=self.lookup,
+            **details,
+        )
 
     def _normalize_choice_value(self, key, value):
         """Map a choice field display label back to its API value."""
@@ -407,6 +482,12 @@ class CreateSubCommand(BaseSubCommand):
         self.parser.add_argument(
             "--json", action="store_true", help="Display mutation results as a JSON envelope."
         )
+        self.parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Resolve references and report would_create/would_update/"
+            "would_unchanged operations with diffs, without writing.",
+        )
 
     def run(self):
         """Run command.
@@ -420,11 +501,22 @@ class CreateSubCommand(BaseSubCommand):
         - Create/Update objects defined in YAML file
           $ nbcli create file.yml
         """
+        dry_run = self.args.dry_run
+        if not dry_run:
+            self.enforce_writable()
+
         with open(self.args.file) as fh:
             self.logger.debug("Reading yaml file")
             data_stream = load_create_yaml(fh.read())
 
         operations = OperationCollector()
+
+        def ops_data():
+            data = operations.data()
+            if dry_run:
+                data["dry_run"] = True
+            return data
+
         try:
             for data in data_stream:
                 if not data:
@@ -443,7 +535,7 @@ class CreateSubCommand(BaseSubCommand):
                             self.args.file,
                             kind="invalid_input",
                             exit_code=EXIT_INVALID_INPUT,
-                            data=operations.data(),
+                            data=ops_data(),
                         )
                     Upsert(
                         self.netbox,
@@ -452,9 +544,10 @@ class CreateSubCommand(BaseSubCommand):
                         value,
                         parent=None,
                         operations=operations,
+                        dry_run=dry_run,
                     )
         except CommandExit as exc:
-            exc.data = operations.data()
+            exc.data = ops_data()
             raise
         except Exception as exc:
             kind, exit_code, details = exception_metadata(exc)
@@ -468,8 +561,8 @@ class CreateSubCommand(BaseSubCommand):
                 kind=kind,
                 exit_code=exit_code,
                 details=details,
-                data=operations.data(),
+                data=ops_data(),
             )
 
         if self.args.json:
-            self.emit_json(operations.data())
+            self.emit_json(ops_data())

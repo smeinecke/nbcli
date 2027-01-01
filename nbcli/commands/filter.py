@@ -7,11 +7,17 @@ from pynetbox.core.query import RequestError
 from pynetbox.core.response import Record, RecordSet
 from nbcli.commands.base import BaseSubCommand, ExtendAction
 from nbcli.core.choices import ChoiceNormalizer
-from nbcli.core.errors import EXIT_CONFLICT, EXIT_PARTIAL_FAILURE
+from nbcli.core.errors import EXIT_CONFLICT, EXIT_INVALID_INPUT, EXIT_PARTIAL_FAILURE
 from nbcli.core.output import OperationCollector
 from nbcli.core.schema import validate_endpoint_filters
 from nbcli.commands.tools import NbArgs
-from nbcli.core.utils import app_model_by_loc, is_list_of_records, redact_sensitive, rs_limit
+from nbcli.core.utils import (
+    app_model_by_loc,
+    diff_write_kwargs,
+    is_list_of_records,
+    redact_sensitive,
+    rs_limit,
+)
 
 
 class Filter:
@@ -32,6 +38,11 @@ class Filter:
         yes=False,
         operations=None,
         validate=False,
+        dry_run=False,
+        non_interactive=False,
+        max_objects=None,
+        expect_count=None,
+        allow_all=False,
     ):
         """Initialize Filter object."""
         self.model = app_model_by_loc(netbox, model)
@@ -41,6 +52,8 @@ class Filter:
         self.yes = yes
         self.action_failed = False
         self.failure_message = None
+        self.failure_kind = None
+        self.failure_exit = None
         self.operations = operations or OperationCollector()
         self.full_count = None
         self.filter_limit = 0
@@ -49,6 +62,12 @@ class Filter:
         self.list_all = list_all
         self.disable_limit = dl
         self.validate = bool(validate)
+        self.dry_run = bool(dry_run)
+        self.non_interactive = bool(non_interactive)
+        self.max_objects = max_objects
+        self.expect_count = expect_count
+        self.allow_all = bool(allow_all)
+        self._has_narrowing = bool(args)
 
         nba = self._proc_filter_args(netbox, model, args or [], list_all, count)
         if nba is None:
@@ -163,6 +182,43 @@ class Filter:
             self.logger.warning(f'use "--dl" to return all {full_count} results.')
         return rs_limit(result, filter_limit)
 
+    def _fail(self, message, kind=None, exit_code=None):
+        """Mark the action failed with optional semantic metadata."""
+        self.action_failed = True
+        self.failure_message = message
+        self.failure_kind = kind
+        self.failure_exit = exit_code
+        self.result = message
+
+    def _check_guards(self, result):
+        """Enforce mutation guards against the result set about to change."""
+        if not self._has_narrowing and not self.allow_all:
+            self._fail(
+                "Aborting! Mutation without filter arguments would affect every object"
+                " - re-run with a narrowing filter or '--allow-all'.",
+                kind="guard_failed",
+                exit_code=EXIT_CONFLICT,
+            )
+            return False
+        affected = len(result)
+        if self.max_objects is not None and affected > self.max_objects:
+            self._fail(
+                "Aborting! %s objects match, exceeding --max-objects %s."
+                % (affected, self.max_objects),
+                kind="guard_failed",
+                exit_code=EXIT_CONFLICT,
+            )
+            return False
+        if self.expect_count is not None and affected != self.expect_count:
+            self._fail(
+                "Aborting! %s objects match, expected %s (--expect-count)."
+                % (affected, self.expect_count),
+                kind="guard_failed",
+                exit_code=EXIT_CONFLICT,
+            )
+            return False
+        return True
+
     def _act_on_result(self, result, netbox, model, delete, ud, de):
         """Apply the requested object action or store the plain result."""
         if not is_list_of_records(result):
@@ -171,10 +227,12 @@ class Filter:
 
         if delete:
             self.action_type = "delete"
-            self.delete(result)
+            if self._check_guards(result):
+                self.delete(result)
         elif ud:
             self.action_type = "update"
-            self._proc_update(result, netbox, model, ud)
+            if self._check_guards(result):
+                self._proc_update(result, netbox, model, ud)
         elif de:
             self.action_type = "detail"
             self._proc_detail(result, netbox, model, de)
@@ -186,15 +244,9 @@ class Filter:
         ud_nba = NbArgs(netbox, action="patch", model=model)
         ud_nba.proc(*ud)
         if ud_nba.failed:
-            self.action_failed = True
-            self.failure_message = "Aborting! Could not resolve update arguments."
-            self.result = self.failure_message
+            self._fail("Aborting! Could not resolve update arguments.")
         elif ud_nba.args:
-            self.action_failed = True
-            self.failure_message = (
-                "Aborting! Update arguments must be keyword or auto-resolve arguments."
-            )
-            self.result = self.failure_message
+            self._fail("Aborting! Update arguments must be keyword or auto-resolve arguments.")
         else:
             ud_nba.kwargs = self._normalize_choice_kwargs(netbox, model, ud_nba.kwargs)
             self.update(result, ud_nba)
@@ -204,17 +256,35 @@ class Filter:
         de_nba = NbArgs(netbox, model=model)
         de_nba.proc(*de[1:])
         if de_nba.failed:
-            self.action_failed = True
-            self.failure_message = "Aborting! Could not resolve detail endpoint arguments."
-            self.result = self.failure_message
+            self._fail("Aborting! Could not resolve detail endpoint arguments.")
         elif de_nba.args:
-            self.action_failed = True
-            self.failure_message = (
+            self._fail(
                 "Aborting! Detail endpoint arguments must be keyword or auto-resolve arguments."
             )
-            self.result = self.failure_message
         else:
             self.detail(result, de[0], **de_nba.kwargs)
+
+    def _confirm(self, prompt):
+        """Return whether the action is confirmed, applying prompt policy."""
+        if self.yes:
+            return True
+        if self.non_interactive:
+            self._fail(
+                "Aborting! Confirmation required in non-interactive mode"
+                " - re-run with '-y'/'--yes'.",
+                kind="confirmation_required",
+                exit_code=EXIT_INVALID_INPUT,
+            )
+            return False
+        try:
+            ans = input(prompt)
+        except EOFError:
+            self._fail("Aborting! Confirmation required - re-run with '-y'/'--yes'.")
+            return False
+        if ans.lower() != "yes":
+            self._fail("Aborting!")
+            return False
+        return True
 
     def delete(self, result):
         """Delete returned results of filter command."""
@@ -222,24 +292,21 @@ class Filter:
         anslist = list()
         for obj in result:
             anslist.append("{} ({})".format(str(obj), str(obj.id)))
-        if self.yes:
-            ans = "yes"
-        else:
-            try:
-                ans = input(
-                    "Delete {}? ('-y' skips this prompt)\n* {}\n(yes) to delete: ".format(
-                        obj.__class__.__name__, "\n* ".join(anslist)
-                    )
-                )
-            except EOFError:
-                self.action_failed = True
-                self.failure_message = "Aborting! Confirmation required - re-run with '-y'/'--yes'."
-                self.result = self.failure_message
-                return
-        if ans.lower() != "yes":
-            self.action_failed = True
-            self.failure_message = "Aborting!"
-            self.result = self.failure_message
+
+        if self.dry_run:
+            dellist = list()
+            for obj in result:
+                objrep = "{} ({})".format(str(obj), str(obj.id))
+                self.operations.add(self.model_loc, "would_delete", obj=obj, lookup=objrep)
+                dellist.append("{} Would be deleted.".format(objrep))
+            self.result = "\n".join(dellist)
+            return
+
+        if not self._confirm(
+            "Delete {}? ('-y' skips this prompt)\n* {}\n(yes) to delete: ".format(
+                obj.__class__.__name__, "\n* ".join(anslist)
+            )
+        ):
             return
 
         dellist = list()
@@ -255,8 +322,7 @@ class Filter:
                     lookup=objrep,
                     error=exc,
                 )
-                self.action_failed = True
-                self.failure_message = f"Error deleting {objrep}: {exc}"
+                self._fail(f"Error deleting {objrep}: {exc}")
                 dellist.append(self.failure_message)
                 self.result = "\n".join(dellist)
                 return
@@ -281,26 +347,30 @@ class Filter:
         anslist = list()
         for obj in result:
             anslist.append("{} ({})".format(str(obj), str(obj.id)))
-        if self.yes:
-            ans = "yes"
-        else:
-            try:
-                ans = input(
-                    "Update {} with {}? ('-y' skips this prompt)\n* {}\n(yes) to update: ".format(
-                        obj.__class__.__name__,
-                        str(redact_sensitive(nba.kwargs)),
-                        "\n* ".join(anslist),
+
+        if self.dry_run:
+            udlist = list()
+            for obj in result:
+                objrep = "{} ({})".format(str(obj), str(obj.id))
+                diff = diff_write_kwargs(obj, nba.kwargs)
+                if diff:
+                    self.operations.add(
+                        self.model_loc, "would_update", obj=obj, lookup=objrep, diff=diff
                     )
-                )
-            except EOFError:
-                self.action_failed = True
-                self.failure_message = "Aborting! Confirmation required - re-run with '-y'/'--yes'."
-                self.result = self.failure_message
-                return
-        if ans.lower() != "yes":
-            self.action_failed = True
-            self.failure_message = "Aborting!"
-            self.result = self.failure_message
+                    udlist.append("{} Would be updated.".format(objrep))
+                else:
+                    self.operations.add(self.model_loc, "would_unchanged", obj=obj, lookup=objrep)
+                    udlist.append("{} no changes to apply.".format(objrep))
+            self.result = "\n".join(udlist)
+            return
+
+        if not self._confirm(
+            "Update {} with {}? ('-y' skips this prompt)\n* {}\n(yes) to update: ".format(
+                obj.__class__.__name__,
+                str(redact_sensitive(nba.kwargs)),
+                "\n* ".join(anslist),
+            )
+        ):
             return
 
         udlist = list()
@@ -316,8 +386,7 @@ class Filter:
                     lookup=objrep,
                     error=exc,
                 )
-                self.action_failed = True
-                self.failure_message = f"Error updating {objrep}: {exc}"
+                self._fail(f"Error updating {objrep}: {exc}")
                 udlist.append(self.failure_message)
                 self.result = "\n".join(udlist)
                 return
@@ -361,7 +430,10 @@ class Filter:
     def json_data(self):
         """Return command-specific data for the uniform JSON envelope."""
         if self.action_type in ("delete", "update"):
-            return self.operations.data()
+            data = self.operations.data()
+            if self.dry_run:
+                data["dry_run"] = True
+            return data
 
         if self.count_mode or isinstance(getattr(self, "result", None), int):
             return {
@@ -459,6 +531,30 @@ class FilterSubCommand(BaseSubCommand):
             action="store_true",
             help="Disable schema-based filter parameter validation.",
         )
+        self.parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Report would_delete/would_update/would_unchanged operations"
+            " with diffs, without writing (only with -D/--ud).",
+        )
+        self.parser.add_argument(
+            "--max-objects",
+            type=int,
+            metavar="N",
+            help="Abort a mutation if more than N objects would be affected.",
+        )
+        self.parser.add_argument(
+            "--expect-count",
+            type=int,
+            metavar="N",
+            help="Abort a mutation unless exactly N objects would be affected.",
+        )
+        self.parser.add_argument(
+            "--allow-all",
+            action="store_true",
+            help="Allow a mutation with no narrowing filter arguments"
+            " (affects every object of the endpoint).",
+        )
 
     def run(self):
         """Filter Netbox objects by a searchterm and object properties.
@@ -486,13 +582,31 @@ class FilterSubCommand(BaseSubCommand):
                 stdin_args = ["{}{}".format(self.args.pre, i) for i in stdin_args]
             self.args.args = stdin_args + self.args.args
 
-        nbcli_conf = getattr(self.netbox.nbcli.conf, "nbcli", {})
-        if not isinstance(nbcli_conf, dict):
-            nbcli_conf = {}
-        validate_config = nbcli_conf.get("validate_filters", True)
-        if isinstance(validate_config, str):
-            validate_config = validate_config.casefold() not in ("0", "false", "no", "off")
-        validate = bool(validate_config) and not self.args.no_validate
+        mutating = bool(self.args.delete or self.args.ud)
+        if self.args.dry_run and not mutating:
+            self.fail(
+                "--dry-run requires a mutation (-D/--ud).",
+                kind="invalid_input",
+                exit_code=EXIT_INVALID_INPUT,
+            )
+        if (self.args.max_objects is not None or self.args.expect_count is not None) and (
+            not mutating
+        ):
+            self.fail(
+                "--max-objects/--expect-count require a mutation (-D/--ud).",
+                kind="invalid_input",
+                exit_code=EXIT_INVALID_INPUT,
+            )
+        if self.args.allow_all and not mutating:
+            self.fail(
+                "--allow-all requires a mutation (-D/--ud).",
+                kind="invalid_input",
+                exit_code=EXIT_INVALID_INPUT,
+            )
+        if mutating and not self.args.dry_run:
+            self.enforce_writable()
+
+        validate = self._conf_bool("validate_filters", True) and not self.args.no_validate
 
         nbfilter = Filter(
             self.netbox,
@@ -507,15 +621,28 @@ class FilterSubCommand(BaseSubCommand):
             de=self.args.de or [],
             yes=self.args.yes,
             validate=validate,
+            dry_run=self.args.dry_run,
+            non_interactive=self.is_non_interactive(),
+            max_objects=self.args.max_objects,
+            expect_count=self.args.expect_count,
+            allow_all=self.args.allow_all,
         )
 
         if getattr(nbfilter, "action_failed", False):
             operations = getattr(nbfilter, "operations", None)
-            if getattr(operations, "completed", False) is True:
+            failure_kind = getattr(nbfilter, "failure_kind", None)
+            if isinstance(failure_kind, str):
+                kind = failure_kind
+            elif getattr(operations, "completed", False) is True:
                 kind = "partial_failure"
-                exit_code = EXIT_PARTIAL_FAILURE
             else:
                 kind = "action_failed"
+            failure_exit = getattr(nbfilter, "failure_exit", None)
+            if isinstance(failure_exit, int) and not isinstance(failure_exit, bool):
+                exit_code = failure_exit
+            elif getattr(operations, "completed", False) is True:
+                exit_code = EXIT_PARTIAL_FAILURE
+            else:
                 exit_code = EXIT_CONFLICT
             failure = getattr(nbfilter, "failure_message", None)
             if not isinstance(failure, str):

@@ -14,6 +14,14 @@ nbcli:
   # Validate filter parameters against the connected NetBox schema when available.
   validate_filters: true
 
+  # Never prompt for confirmation; mutations requiring it fail instead.
+  # Overrides the per-command --non-interactive flag when true.
+  non_interactive: false
+
+  # Reject all NetBox writes (create, filter updates/deletes, claims).
+  # Read commands and --dry-run still work.
+  read_only: false
+
   # Cache OpenAPI/OPTIONS schema metadata under <nbcli_dir>/cache.
   schema_cache: true
 

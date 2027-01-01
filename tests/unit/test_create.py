@@ -747,3 +747,159 @@ def test_create_json_partial_failure_exit(tmp_path, monkeypatch, capsys):
     assert payload["data"]["summary"]["created"] == 1
     assert payload["data"]["summary"]["failed"] == 1
     assert payload["data"]["operations"][1]["error"] == "write rejected"
+
+
+def test_upsert_dry_run_would_create():
+    """dry_run resolves data but records would_create without writing."""
+    nb = _netbox()
+    site = MagicMock(name="site")
+    site.id = 7
+    nb.dcim.sites.filter.return_value = [site]
+    operations = __import__("nbcli.core.output", fromlist=["OperationCollector"]).OperationCollector()
+
+    Upsert(
+        nb,
+        _LOGGER,
+        "device",
+        [{"name": "web-1", "site": "DC 1"}],
+        parent=None,
+        operations=operations,
+        dry_run=True,
+    )
+
+    nb.dcim.devices.create.assert_not_called()
+    nb.dcim.devices.update.assert_not_called()
+    op = operations.operations[0]
+    assert op["action"] == "would_create"
+    assert op["resolved"] == {"name": "web-1", "site": 7}
+    assert operations.summary["would_create"] == 1
+
+
+def test_upsert_dry_run_would_update_with_diff():
+    """dry_run diffs resolved kwargs against the existing object."""
+    from pynetbox.core.response import Record
+
+    nb = _netbox()
+    existing = Record(
+        {"id": 10, "name": "web-1", "description": "old", "status": {"value": "active", "label": "Active"}},
+        None,
+        None,
+    )
+    nb.dcim.devices.filter.return_value = [existing]
+    operations = __import__("nbcli.core.output", fromlist=["OperationCollector"]).OperationCollector()
+
+    Upsert(
+        nb,
+        _LOGGER,
+        "device",
+        [{"name": "web-1", "description": "new", "status": "active"}],
+        parent=None,
+        operations=operations,
+        dry_run=True,
+    )
+
+    op = operations.operations[0]
+    assert op["action"] == "would_update"
+    assert op["id"] == 10
+    assert op["diff"] == {"description": {"current": "old", "new": "new"}}
+
+
+def test_upsert_dry_run_would_unchanged():
+    """dry_run records would_unchanged when nothing differs."""
+    from pynetbox.core.response import Record
+
+    nb = _netbox()
+    existing = Record({"id": 10, "name": "web-1", "description": "same"}, None, None)
+    nb.dcim.devices.filter.return_value = [existing]
+    operations = __import__("nbcli.core.output", fromlist=["OperationCollector"]).OperationCollector()
+
+    Upsert(
+        nb,
+        _LOGGER,
+        "device",
+        [{"name": "web-1", "description": "same"}],
+        parent=None,
+        operations=operations,
+        dry_run=True,
+    )
+
+    op = operations.operations[0]
+    assert op["action"] == "would_unchanged"
+    assert "diff" not in op
+
+
+def test_upsert_dry_run_pending_parent():
+    """A child of a would-create parent marks parent_resolution pending."""
+    nb = _netbox()
+    nb.dcim.sites.filter.return_value = []
+    nb.dcim.devices.filter.return_value = []
+    operations = __import__("nbcli.core.output", fromlist=["OperationCollector"]).OperationCollector()
+
+    Upsert(
+        nb,
+        _LOGGER,
+        "site",
+        {"name": "new-site", "slug": "new-site", "device": [{"name": "web-1"}]},
+        parent=None,
+        operations=operations,
+        dry_run=True,
+    )
+
+    assert nb.dcim.sites.create.assert_not_called() is None
+    actions = {op["model"]: op["action"] for op in operations.operations}
+    assert actions["dcim.sites"] == "would_create"
+    assert actions["dcim.devices"] == "would_create"
+    child = operations.operations[1]
+    assert child["parent_resolution"] == "pending"
+    assert child["resolved"].get("site") == "<pending>"
+
+
+def test_create_dry_run_json_envelope(tmp_path, monkeypatch, capsys):
+    """create --dry-run --json emits would_* actions and dry_run marker."""
+    create_file = tmp_path.joinpath("objects.yml")
+    create_file.write_text("device:\n- name: web-1\n  site: 7\n")
+    command, args = _create_command(["create", str(create_file), "--json", "--dry-run"])
+    netbox = _netbox()
+    netbox.dcim.devices.filter.return_value = []
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["dry_run"] is True
+    assert payload["data"]["operations"][0]["action"] == "would_create"
+    netbox.dcim.devices.create.assert_not_called()
+
+
+def test_create_read_only_rejected(tmp_path, monkeypatch):
+    """read_only config blocks create with a read_only error and exit 5."""
+    create_file = tmp_path.joinpath("objects.yml")
+    create_file.write_text("device:\n- name: web-1\n")
+    command, args = _create_command(["create", str(create_file)])
+    netbox = _netbox()
+    netbox.nbcli.conf = types.SimpleNamespace(nbcli={"read_only": True})
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    with pytest.raises(SystemExit) as excinfo:
+        command._pre_run_(args)
+
+    assert excinfo.value.code == 5
+    netbox.dcim.devices.create.assert_not_called()
+
+
+def test_create_dry_run_allowed_in_read_only(tmp_path, monkeypatch, capsys):
+    """--dry-run still runs under read_only since it writes nothing."""
+    create_file = tmp_path.joinpath("objects.yml")
+    create_file.write_text("device:\n- name: web-1\n")
+    command, args = _create_command(["create", str(create_file), "--json", "--dry-run"])
+    netbox = _netbox()
+    netbox.nbcli.conf = types.SimpleNamespace(nbcli={"read_only": True})
+    netbox.dcim.devices.filter.return_value = []
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["dry_run"] is True

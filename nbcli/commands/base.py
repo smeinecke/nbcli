@@ -8,8 +8,15 @@ import sys
 from pydoc import getdoc
 from textwrap import dedent
 from nbcli.core.config import get_session
-from nbcli.core.errors import CommandExit, EXIT_ERROR, EXIT_INTERRUPTED, exception_metadata
+from nbcli.core.errors import (
+    CommandExit,
+    EXIT_CONFLICT,
+    EXIT_ERROR,
+    EXIT_INTERRUPTED,
+    exception_metadata,
+)
 from nbcli.core.output import LogCapture, error_object, print_json_envelope
+from nbcli.core.utils import config_bool
 from nbcli.views.tools import nbprint
 
 
@@ -38,6 +45,12 @@ def get_common_parser():
     common_parser.add_argument("-v", "--verbose", action="count", help="Show more logging messages")
 
     common_parser.add_argument("-q", "--quiet", action="count", help="Show fewer logging messages")
+
+    common_parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Never prompt; commands needing confirmation fail instead.",
+    )
 
     return common_parser
 
@@ -282,6 +295,36 @@ class BaseSubCommand:
             details=details,
             data=data,
         )
+
+    def _nbcli_conf(self):
+        """Return the [nbcli] config section as a dict."""
+        conf = getattr(getattr(self.netbox, "nbcli", None), "conf", None)
+        section = getattr(conf, "nbcli", {})
+        return section if isinstance(section, dict) else {}
+
+    def _conf_bool(self, key, default=False):
+        """Read a boolean nbcli config option."""
+        return config_bool(self._nbcli_conf().get(key), default)
+
+    def is_non_interactive(self):
+        """Return whether prompts must be replaced by failures."""
+        if getattr(self.args, "non_interactive", False):
+            return True
+        return self._conf_bool("non_interactive")
+
+    def is_read_only(self):
+        """Return whether NetBox writes are disabled for this session."""
+        return self._conf_bool("read_only")
+
+    def enforce_writable(self):
+        """Fail the command when the session is configured read-only."""
+        if self.is_read_only():
+            self.fail(
+                "NetBox writes are disabled (nbcli.read_only); '%s' cannot write.",
+                self.name,
+                kind="read_only",
+                exit_code=EXIT_CONFLICT,
+            )
 
     def setup(self):
         """Define additional parser options for sub command."""

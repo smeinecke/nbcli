@@ -191,6 +191,56 @@ def assign_write_value(mapping, key, value, action):
 SENSITIVE_KEY_PARTS = ("token", "key", "secret", "password")
 
 
+def config_bool(value, default=False):
+    """Coerce a config value (possibly an env-provided string) to bool."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.casefold() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
+def normalize_for_compare(value):
+    """Normalize a serialized or write-side value for diff comparison.
+
+    Nested object references collapse to their id, choice dicts to their
+    value, and lists normalize element-wise so a write kwargs dict can be
+    compared against a Record's serialized state.
+    """
+    if isinstance(value, Record):
+        return normalize_for_compare(dict(value))
+    if isinstance(value, dict):
+        if "id" in value:
+            return normalize_for_compare(value["id"])
+        if set(value.keys()) == {"value", "label"}:
+            return normalize_for_compare(value["value"])
+        return {str(key): normalize_for_compare(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [normalize_for_compare(item) for item in value]
+    return value
+
+
+def diff_write_kwargs(obj, kwargs):
+    """Return {key: {current, new}} for kwargs differing from obj state.
+
+    Comparison is best-effort: both sides are normalized so resolved ids
+    and choice values compare correctly; anything else falls back to
+    plain equality. Keys absent from the object count as changed.
+    """
+    try:
+        current = dict(obj)
+    except (TypeError, ValueError, AttributeError):
+        current = {}
+
+    diff = {}
+    for key, new_value in kwargs.items():
+        cur_norm = normalize_for_compare(current.get(key))
+        new_norm = normalize_for_compare(new_value)
+        if cur_norm != new_norm:
+            diff[key] = {"current": cur_norm, "new": new_norm}
+    return diff
+
+
 def redact_sensitive(value):
     """Return a copy of value with sensitive mapping values replaced."""
     if isinstance(value, dict):

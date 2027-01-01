@@ -96,3 +96,65 @@ def test_rend_table_empty_input_returns_empty_string():
     """Rendering no rows is a no-op, not an IndexError."""
     assert rend_table([]) == ""
     assert rend_table([[]]) == ""
+
+
+def test_config_bool_coercion():
+    """config_bool accepts strings from env-provided config values."""
+    from nbcli.core.utils import config_bool
+
+    for truthy in (True, "true", "True", "yes", "on", "1"):
+        assert config_bool(truthy) is True
+    for falsy in (False, "false", "False", "no", "off", "0", ""):
+        assert config_bool(falsy) is False
+    assert config_bool(None) is False
+    assert config_bool(None, default=True) is True
+
+
+def test_normalize_for_compare():
+    """Nested objects collapse to ids and choice dicts to values."""
+    from nbcli.core.utils import normalize_for_compare
+
+    assert normalize_for_compare({"id": 7, "display": "dc1"}) == 7
+    assert normalize_for_compare({"value": "active", "label": "Active"}) == "active"
+    assert normalize_for_compare([{"id": 1}, {"id": 2}]) == [1, 2]
+    assert normalize_for_compare("plain") == "plain"
+    assert normalize_for_compare(None) is None
+    assert normalize_for_compare({"object_id": 5, "object_type": "dcim.interface"}) == {
+        "object_id": 5,
+        "object_type": "dcim.interface",
+    }
+
+
+def test_diff_write_kwargs():
+    """diff_write_kwargs reports only fields whose normalized values differ."""
+    from nbcli.core.utils import diff_write_kwargs
+
+    obj = {
+        "description": "old",
+        "site": {"id": 7, "display": "dc1"},
+        "status": {"value": "active", "label": "Active"},
+    }
+    diff = diff_write_kwargs(
+        obj,
+        {
+            "description": "new",
+            "site": 7,
+            "status": "active",
+            "tenant": 3,
+        },
+    )
+    assert diff == {
+        "description": {"current": "old", "new": "new"},
+        "tenant": {"current": None, "new": 3},
+    }
+
+
+def test_diff_write_kwargs_records_and_lists():
+    """Diffs normalize list fields element-wise on both sides."""
+    from nbcli.core.utils import diff_write_kwargs
+
+    obj = {"tags": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]}
+    assert diff_write_kwargs(obj, {"tags": [1, 2]}) == {}
+    assert diff_write_kwargs(obj, {"tags": [1, 3]}) == {
+        "tags": {"current": [1, 2], "new": [1, 3]}
+    }
