@@ -14,6 +14,7 @@ from nbcli.core.utils import (
     app_model_by_loc,
     assign_write_value,
     diff_write_kwargs,
+    json_safe,
     redact_sensitive,
 )
 from nbcli.commands.base import BaseSubCommand
@@ -270,7 +271,7 @@ class Upsert:
             )
         else:
             action = "would_create"
-            details["resolved"] = redact_sensitive(dict(self.args.kwargs))
+            details["resolved"] = json_safe(redact_sensitive(dict(self.args.kwargs)))
             self.logger.info(
                 "Would create %s with data: %s",
                 self.res.alias,

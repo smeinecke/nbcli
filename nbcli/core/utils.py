@@ -217,7 +217,20 @@ def normalize_for_compare(value):
         return {str(key): normalize_for_compare(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [normalize_for_compare(item) for item in value]
-    return value
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def json_safe(value):
+    """Return a JSON-serializable copy of value (non-primitives become str)."""
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
 
 
 def diff_write_kwargs(obj, kwargs):

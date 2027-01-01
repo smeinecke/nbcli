@@ -975,3 +975,63 @@ def test_filter_command_non_interactive_flag(monkeypatch):
         command._pre_run_(args)
 
     assert excinfo.value.code == 2
+
+
+def test_expect_count_guard_fires_on_empty_result():
+    """--expect-count must still abort when zero objects matched."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["no-such-address"],
+        delete=True,
+        yes=True,
+        expect_count=3,
+    )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "guard_failed"
+    assert "0 objects match" in f.failure_message
+
+
+def test_expect_count_zero_allows_empty_result():
+    """--expect-count 0 is satisfied by an empty result set."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=["no-such-address"],
+        delete=True,
+        yes=True,
+        expect_count=0,
+    )
+
+    assert f.action_failed is False
+
+
+def test_delete_empty_result_still_requires_allow_all():
+    """An unfiltered mutation stays guarded even when the endpoint is empty."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.filter.return_value = []
+
+    f = Filter(
+        nb,
+        "address",
+        logging.getLogger("nbcli.test"),
+        args=[],
+        delete=True,
+        yes=True,
+    )
+
+    assert f.action_failed is True
+    assert f.failure_kind == "guard_failed"
+    assert "allow-all" in f.failure_message

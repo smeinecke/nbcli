@@ -221,19 +221,26 @@ class Filter:
 
     def _act_on_result(self, result, netbox, model, delete, ud, de):
         """Apply the requested object action or store the plain result."""
+        if (delete or ud) and isinstance(result, list):
+            # Guards also apply to an empty result set so precondition checks
+            # like --expect-count are not silently bypassed by zero matches.
+            self.action_type = "delete" if delete else "update"
+            if not self._check_guards(result):
+                return
+            if not is_list_of_records(result):
+                self.result = result
+                return
+            if delete:
+                self.delete(result)
+            else:
+                self._proc_update(result, netbox, model, ud)
+            return
+
         if not is_list_of_records(result):
             self.result = result
             return
 
-        if delete:
-            self.action_type = "delete"
-            if self._check_guards(result):
-                self.delete(result)
-        elif ud:
-            self.action_type = "update"
-            if self._check_guards(result):
-                self._proc_update(result, netbox, model, ud)
-        elif de:
+        if de:
             self.action_type = "detail"
             self._proc_detail(result, netbox, model, de)
         else:

@@ -572,3 +572,72 @@ def test_prefixclaim_reuse_ambiguous_conflict(caplog):
 
     assert excinfo.value.code == 5
     assert "Multiple child prefixes" in caplog.text
+
+
+def test_ipclaim_reuse_existing_ambiguous_claims(caplog):
+    """--reuse-existing with several claims for the FQDN conflicts."""
+    command = _command(
+        IpClaimSubCommand, ["192.168.1.0/24", "host5.example.com", "--reuse-existing"]
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter(
+        [
+            _existing_address(addr_id=9, address="192.168.1.9/24"),
+            _existing_address(addr_id=10, address="192.168.1.10/24"),
+        ]
+    )
+
+    with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
+
+    assert excinfo.value.code == 5
+    assert "multiple addresses" in caplog.text
+
+
+def test_ipclaim_reuse_existing_matches_second_claim(capsys):
+    """--address matching any one of several claims returns unchanged."""
+    command = _command(
+        IpClaimSubCommand,
+        [
+            "192.168.1.0/24",
+            "host5.example.com",
+            "--reuse-existing",
+            "--address",
+            "192.168.1.10",
+            "--json",
+        ],
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter(
+        [
+            _existing_address(addr_id=9, address="192.168.1.9/24"),
+            _existing_address(addr_id=10, address="192.168.1.10/24"),
+        ]
+    )
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["id"] == 10
+    assert payload["data"]["operations"][0]["action"] == "unchanged"
+
+
+def test_prefixclaim_reuse_scoped_to_parent_vrf():
+    """The existing-child lookup is scoped to the parent prefix's VRF."""
+    command = _command(
+        PrefixClaimSubCommand,
+        ["10.0.0.0/16", "--length", "24", "--description", "dc1", "--reuse-existing"],
+    )
+    vrf = MagicMock(id=7)
+    command.netbox.ipam.prefixes.filter.side_effect = [
+        [_prefix_mock(command, vrf=vrf)],
+        iter([types.SimpleNamespace(id=33, prefix="10.0.9.0/24", description="dc1")]),
+    ]
+
+    command.run()
+
+    children_call = command.netbox.ipam.prefixes.filter.call_args_list[1]
+    assert children_call.kwargs["vrf_id"] == 7
+    assert children_call.kwargs["within"] == "10.0.0.0/16"

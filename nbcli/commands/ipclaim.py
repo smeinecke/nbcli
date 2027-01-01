@@ -129,7 +129,7 @@ class IpClaimSubCommand(BaseSubCommand):
 
         existing = self._existing_claim(network, vrf_id, operations)
         if existing:
-            self._handle_existing(existing[0], requested_cidr, operations)
+            self._handle_existing(existing, requested_cidr, operations)
             return
 
         if requested_cidr is not None:
@@ -198,43 +198,61 @@ class IpClaimSubCommand(BaseSubCommand):
                 exc,
                 data=operations.data(),
             )
-        return None
 
-    def _handle_existing(self, existing_obj, requested_cidr, operations):
+    def _handle_existing(self, existing, requested_cidr, operations):
         """Fail or return an existing claim per --reuse-existing semantics."""
-        existing_addr = str(_object_field(existing_obj, "address"))
+        addresses = [str(_object_field(obj, "address")) for obj in existing]
         details = {
-            "existing": {
-                "id": _object_field(existing_obj, "id"),
-                "address": existing_addr,
-                "dns_name": _object_field(existing_obj, "dns_name"),
-            }
+            "existing": [
+                {
+                    "id": _object_field(obj, "id"),
+                    "address": str(_object_field(obj, "address")),
+                    "dns_name": _object_field(obj, "dns_name"),
+                }
+                for obj in existing
+            ]
         }
         if not self.args.reuse_existing:
             details["reason"] = "fqdn_already_claimed"
             self.fail(
                 "FQDN %s already claimed by %s",
                 self.args.fqdn,
-                existing_addr,
+                ", ".join(addresses),
                 kind="conflict",
                 exit_code=EXIT_CONFLICT,
                 details=details,
                 data=operations.data(),
             )
-        if requested_cidr is not None and existing_addr != requested_cidr:
+        if requested_cidr is not None:
+            matches = [obj for obj, addr in zip(existing, addresses) if addr == requested_cidr]
+        else:
+            matches = existing
+        if requested_cidr is not None and not matches:
             details["reason"] = "address_mismatch"
             details["requested"] = requested_cidr
             self.fail(
                 "FQDN %s is claimed by %s, not requested address %s",
                 self.args.fqdn,
-                existing_addr,
+                ", ".join(addresses),
                 requested_cidr,
                 kind="conflict",
                 exit_code=EXIT_CONFLICT,
                 details=details,
                 data=operations.data(),
             )
-        existing_obj = _wrap_response(existing_obj)
+        if len(matches) > 1:
+            details["reason"] = "ambiguous_existing"
+            self.fail(
+                "FQDN %s is claimed by multiple addresses in %s",
+                self.args.fqdn,
+                self.args.prefix,
+                kind="conflict",
+                exit_code=EXIT_CONFLICT,
+                details=details,
+                data=operations.data(),
+            )
+        existing_obj = _wrap_response(matches[0])
+        existing_addr = str(_object_field(existing_obj, "address"))
         operations.add(
             "ipam.ip_addresses",
             "unchanged",
@@ -292,7 +310,6 @@ class IpClaimSubCommand(BaseSubCommand):
                 exc,
                 data=operations.data(),
             )
-        return None
 
     def _claim_next(self, nb_prefix, vrf_id, operations):
         """Allocate the next available address via the server-side endpoint."""

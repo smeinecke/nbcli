@@ -158,3 +158,36 @@ def test_diff_write_kwargs_records_and_lists():
     assert diff_write_kwargs(obj, {"tags": [1, 3]}) == {
         "tags": {"current": [1, 2], "new": [1, 3]}
     }
+
+
+def test_json_safe_serializes_non_primitives():
+    """json_safe converts non-JSON values while preserving structure."""
+    import datetime
+    import json
+
+    from nbcli.core.utils import json_safe
+
+    data = {
+        "when": datetime.date(2024, 1, 2),
+        "nested": {"raw": b"bytes", "items": [1, None, {"deep": (1, 2)}]},
+    }
+    safe = json_safe(data)
+    assert safe == {
+        "when": "2024-01-02",
+        "nested": {"raw": "b'bytes'", "items": [1, None, {"deep": [1, 2]}]},
+    }
+    json.dumps(safe)
+
+
+def test_normalize_for_compare_stringifies_non_primitives():
+    """A YAML-parsed date compares equal to its API string form."""
+    import datetime
+    import json
+
+    from nbcli.core.utils import diff_write_kwargs, normalize_for_compare
+
+    assert normalize_for_compare(datetime.date(2024, 1, 2)) == "2024-01-02"
+    assert normalize_for_compare("2024-01-02") == "2024-01-02"
+    diff = diff_write_kwargs({}, {"when": datetime.date(2024, 1, 2)})
+    json.dumps(diff)
+    assert diff["when"]["new"] == "2024-01-02"

@@ -11,7 +11,7 @@ from nbcli.core.errors import (
     EXIT_NOT_FOUND,
     exception_metadata,
 )
-from nbcli.core.ipam import resolve_prefix
+from nbcli.core.ipam import object_id, resolve_prefix
 from nbcli.core.output import OperationCollector
 from nbcli.commands.ipclaim import _object_field, _wrap_response
 
@@ -127,7 +127,7 @@ class PrefixClaimSubCommand(BaseSubCommand):
             )
 
         if self.args.reuse_existing:
-            match = self._find_existing(network, operations)
+            match = self._find_existing(network, nb_prefix, operations)
             if match is not None:
                 match = _wrap_response(match)
                 operations.add(
@@ -184,10 +184,15 @@ class PrefixClaimSubCommand(BaseSubCommand):
         self.logger.info("Claimed %s", _object_field(result, "prefix"))
         self._output(result, operations)
 
-    def _find_existing(self, network, operations):
+    def _find_existing(self, network, nb_prefix, operations):
         """Return the single matching child prefix, or fail on ambiguity."""
+        vrf_id = object_id(getattr(nb_prefix, "vrf", None))
+        filters = {
+            "within": str(network),
+            "vrf_id": vrf_id if vrf_id is not None else "null",
+        }
         try:
-            children = list(self.netbox.ipam.prefixes.filter(within=str(network)))
+            children = list(self.netbox.ipam.prefixes.filter(**filters))
         except RequestError as exc:
             self._fail_exception(
                 "Error querying child prefixes of %s: %s",
