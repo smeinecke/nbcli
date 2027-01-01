@@ -31,3 +31,13 @@ Everything else stays a string — use sites convert numeric values themselves.
 
 `nbcli info --detailed` prints the currently active `NBCLI_*` variables;
 values containing `TOKEN`, `KEY`, `SECRET`, or `PASSWORD` are masked.
+
+## nbcli section variables
+
+| Variable | Default | Effect |
+| -------- | ------- | ------ |
+| `NBCLI_NBCLI_FILTER_LIMIT` | `50` | Result cap for filter/search (`0` disables) |
+| `NBCLI_NBCLI_VALIDATE_FILTERS` | `true` | Validate `nbcli filter` params against the instance's OpenAPI schema; invalid filters exit `7` |
+| `NBCLI_NBCLI_SCHEMA_CACHE` | `true` | Persist OpenAPI/OPTIONS metadata under `<nbcli_dir>/cache/` |
+| `NBCLI_NBCLI_SCHEMA_CACHE_TTL` | `86400` | Schema cache lifetime in seconds; stale cache is a fallback |
+| `NBCLI_NBCLI_MAX_WORKERS` | `4` | Thread pool size when `pynetbox.threading` is on |

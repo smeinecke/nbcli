@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import json
 import logging
 import types
 from importlib.resources import files
@@ -12,6 +13,7 @@ from pynetbox.core.query import Request
 from pynetbox.core.response import Record, RecordSet
 
 from nbcli.commands.filter import Filter, FilterSubCommand
+from nbcli.core.errors import FilterValidationError
 from nbcli.core.utils import ResMgr
 
 _RESDICT = yaml.safe_load((files("nbcli.core") / "resolve_reference.yml").read_text())
@@ -465,7 +467,7 @@ def test_filter_command_exits_nonzero_when_action_aborted(monkeypatch):
         try:
             cmd.run()
         except SystemExit as exc:
-            assert exc.code == 1
+            assert exc.code == 5
         else:
             raise AssertionError("aborted action unexpectedly exited successfully")
 
@@ -543,3 +545,104 @@ def test_detail_plain_attribute_rejects_query_kwargs():
 
     assert f.action_failed
     assert "queryable detail endpoint" in f.result
+
+
+def test_filter_validation_receives_query_args_and_kwargs():
+    """Filter validation sees named filters and positional q-style args."""
+    nb = _netbox()
+    ep = nb.dcim.devices
+    ep.count.return_value = 1
+    ep.filter.return_value = []
+    logger = logging.getLogger("nbcli.test")
+
+    with patch("nbcli.commands.filter.validate_endpoint_filters") as validate:
+        Filter(
+            nb,
+            "device",
+            logger,
+            args=["web", "site_id=1"],
+            validate=True,
+        )
+
+    validate.assert_called_once_with(
+        nb,
+        "device",
+        {"site_id": "1"},
+        args=["web"],
+        logger=logger,
+    )
+
+
+def test_filter_command_no_validate_disables_schema_check(monkeypatch):
+    """--no-validate bypasses schema metadata without changing query behavior."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    command.args = parser.parse_args(
+        ["filter", "device", "site_id=1", "--no-validate"]
+    )
+    command.netbox = _netbox()
+    command.logger = logging.getLogger("nbcli.test")
+    command.nbprint = lambda result, cols=None: None
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    fake_filter = MagicMock()
+    fake_filter.result = []
+    fake_filter.action_failed = False
+    with patch("nbcli.commands.filter.Filter", return_value=fake_filter) as filter_cls:
+        command.run()
+
+    assert filter_cls.call_args.kwargs["validate"] is False
+
+
+def test_filter_json_emits_read_envelope(monkeypatch, capsys):
+    """filter --json wraps results and pagination metadata in the envelope."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    args = parser.parse_args(["filter", "device", "name=web-1", "--json"])
+    netbox = _netbox()
+    netbox.nbcli.conf.nbcli = {"validate_filters": False}
+    record = Record({"id": 7, "name": "web-1"}, None, None)
+    netbox.dcim.devices.count.return_value = 1
+    netbox.dcim.devices.filter.return_value = [record]
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["command"] == "filter"
+    assert payload["data"]["model"] == "dcim.devices"
+    assert payload["data"]["count"] == 1
+    assert payload["data"]["returned"] == 1
+    assert payload["data"]["truncated"] is False
+    assert payload["data"]["results"] == [{"id": 7, "name": "web-1"}]
+
+
+def test_filter_validation_error_json_exit_code(monkeypatch, capsys):
+    """Rejected filter names produce the dedicated JSON error and exit code."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = FilterSubCommand(subparsers)
+    args = parser.parse_args(["filter", "device", "bogus=x", "--json"])
+    netbox = _netbox()
+    netbox.nbcli.conf.nbcli = {"validate_filters": True}
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    error = FilterValidationError("device", ["bogus"], ["name", "site_id"])
+
+    with patch("nbcli.commands.filter.validate_endpoint_filters", side_effect=error):
+        try:
+            command._pre_run_(args)
+        except SystemExit as exc:
+            assert exc.code == 7
+        else:
+            raise AssertionError("invalid filter unexpectedly succeeded")
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["errors"][0]["type"] == "filter_validation_error"
+    assert payload["errors"][0]["exit_code"] == 7
+    assert payload["errors"][0]["details"]["invalid_filters"] == ["bogus"]

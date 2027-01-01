@@ -2,7 +2,7 @@
 
 import logging
 from importlib.resources import files
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -299,3 +299,28 @@ def test_parent_reference_uses_same_model_not_region(model, endpoint_path):
     endpoint.filter.assert_called_once_with(name="Parent")
     nb.dcim.regions.filter.assert_not_called()
     assert nb_args.kwargs == {"parent_id": 6}
+
+
+def test_nested_resolve_validates_reference_query():
+    """Validation propagates into auto-resolve subqueries when enabled."""
+    nb = _netbox()
+    site = MagicMock(name="site")
+    site.id = 3
+    nb.dcim.sites.filter.return_value = [site]
+
+    with patch("nbcli.commands.tools.validate_endpoint_filters") as validate:
+        nba, result = NbArgs(nb, validate=True).resolve(
+            "site",
+            "dc1",
+            kwargs={"region_id": 4},
+        )
+
+    validate.assert_called_once_with(
+        nb,
+        "dcim.sites",
+        {"region_id": 4, "name": "dc1"},
+        logger=nb.nbcli.logger,
+    )
+    nb.dcim.sites.filter.assert_called_once_with(region_id=4, name="dc1")
+    assert result == [site]
+    assert nba.kwargs == {"region_id": 4, "name": "dc1"}

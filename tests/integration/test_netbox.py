@@ -137,3 +137,81 @@ address:
     assert obj["status"]["value"] == "active"
     assert obj["role"]["value"] == "vip"
     assert [tag["name"] for tag in obj["tags"]] == ["IntegrationInternal"]
+
+
+def test_schema_command_json(nbcli_env):
+    """nbcli schema <model> --json returns dynamic filter/write metadata."""
+    result = _run_nbcli(nbcli_env, "schema", "device", "--json")
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["output_version"] == 1
+    data = payload["data"]
+    assert data["model"] == "dcim.devices"
+    assert data["available"] is True
+    assert "name" in data["filters"]
+    assert data["fields"]
+    assert data["required_fields"]
+    assert data["write_schema"]
+
+
+def test_schema_list_json(nbcli_env):
+    """nbcli schema --json lists all supported models with availability."""
+    result = _run_nbcli(nbcli_env, "schema", "--json")
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    models = payload["data"]["models"]
+    dev = next(m for m in models if m["model"] == "dcim.devices")
+    assert dev["available"] is True
+    assert dev["filter_count"] > 0
+
+
+def test_invalid_filter_exits_7(nbcli_env):
+    """device_role is not a valid ipam.ip_addresses filter - exits 7."""
+    result = _run_nbcli(
+        nbcli_env, "filter", "address", "device_role=x", "--json", check=False
+    )
+    assert result.returncode == 7, f"rc={result.returncode}: {result.stderr}"
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["errors"][0]["type"] == "filter_validation_error"
+    assert payload["errors"][0]["exit_code"] == 7
+    assert "device_role" in payload["errors"][0]["details"]["invalid_filters"]
+
+
+def test_invalid_filter_no_validate_bypasses(nbcli_env):
+    """--no-validate skips schema validation entirely."""
+    result = _run_nbcli(
+        nbcli_env, "filter", "address", "device_role=x", "--no-validate", check=False
+    )
+    # NetBox ignores the bad filter and returns every address - exit 0
+    assert result.returncode == 0, result.stderr
+
+
+def test_valid_filter_still_works(nbcli_env):
+    """A valid filter passes validation and returns envelope-wrapped results."""
+    result = _run_nbcli(nbcli_env, "filter", "site", "name=IntegrationSite", "--json")
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["data"]["model"] == "dcim.sites"
+    assert payload["data"]["count"] >= 1
+    assert payload["data"]["results"]
+
+
+def test_create_json_operations_across_upserts(nbcli_env, tmp_path):
+    """create --json reports created then unchanged/updated across re-runs."""
+    create_yml = tmp_path / "op_addr.yml"
+    create_yml.write_text(
+        "address:\n- address: 10.30.31.30/25\n"
+        "  dns_name: opcheck.example.com\n  status: active\n"
+    )
+    p1 = json.loads(_run_nbcli(nbcli_env, "create", str(create_yml), "--json").stdout)
+    assert p1["ok"] is True
+    assert p1["command"] == "create"
+    s1 = p1["data"]["summary"]
+    assert s1["created"] + s1["updated"] + s1["unchanged"] == 1
+    assert p1["data"]["operations"][0]["model"] == "ipam.ip_addresses"
+
+    p2 = json.loads(_run_nbcli(nbcli_env, "create", str(create_yml), "--json").stdout)
+    s2 = p2["data"]["summary"]
+    assert s2["unchanged"] + s2["updated"] == 1
+    assert s2["created"] == 0

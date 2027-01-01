@@ -20,7 +20,7 @@ When the user asks about nbcli - how to use it, how to configure it, or how to c
 - Default config directory: `~/.nbcli/`, overridable with the `NBCLI_DIR` environment variable.
 - Config file: `<nbcli_dir>/user_config.yml` (minimum required: `pynetbox.url` and `pynetbox.token`).
 - Optional `requests` section sets `requests.Session` attributes (e.g. `verify: false` to disable SSL verification).
-- Optional `nbcli` section can set `filter_limit`, `max_workers`, and `search_objects`.
+- Optional `nbcli` section can set `filter_limit`, `max_workers`, `search_objects`, `validate_filters` (default true - OpenAPI-based filter validation), `schema_cache`/`schema_cache_ttl` (schema metadata cache under `<nbcli_dir>/cache/`).
 - Environment variables can override config values with the prefix `NBCLI_{SECTION}_` (e.g. `NBCLI_PYNETBOX_URL`, `NBCLI_REQUESTS_VERIFY`). Use `NBCLI_DIR` to override the config directory and `NBCLI_LOGLEVEL` for logging verbosity.
 - User extensions are loaded from `<nbcli_dir>/user_extensions/user_commands.py` and `user_views.py`.
 
@@ -29,14 +29,16 @@ When the user asks about nbcli - how to use it, how to configure it, or how to c
 Use these as quick reference, but verify exact options in the docs and `--help` output.
 
 - `nbcli init` - create the user config directory and default files.
-- `nbcli info [--detailed | --models [model]]` - show version/model/endpoint info.
+- `nbcli info [--detailed | --models [model]] [--json]` - show version/model/endpoint info.
 - `nbcli search [obj_type] <searchterm> [--json]` - global search across configured object types. Use `--json` for agent/machine-readable output.
+- `nbcli schema [model] [--json] [--refresh|--no-cache]` - dynamic NetBox introspection: valid GET filters, writable fields, required fields, choices, reference targets, endpoint availability. Use `schema <model> --json` to discover valid filters before constructing `filter` commands.
 - `nbcli filter <model> [args...]` - filter by search term, keyword args, auto-resolve (`object:name`), and compound-resolve (`object::object:name`).
+  - Filter parameters are validated against the instance's OpenAPI schema by default - invalid names exit `7` with `filter_validation_error` instead of being silently ignored by NetBox. `--no-validate` bypasses; `cf_*` filters are always exempt. If schema metadata can't be loaded, validation is skipped with a warning.
   - Output controls: `--json`, `--detail`, `--view VIEW`, `--cols COLS ...`, `--sort FIELD ...`, `--delim SEP`, `--nh`, `--dl`.
   - `--cols` also trims `--json` output to the listed attribute paths; `--sort` orders IPs/numerics numerically (`--sort=-FIELD` for descending); `--delim SEP` joins columns (e.g. `|`, `\t`) for `cut`/`awk`/`xargs` pipelines. Never post-process `--json` with python/jq just to pick fields or sort - use `--cols` and `--sort` instead.
   - Mutating flags: `-D` (delete), `--ud` (update) - prompt for confirmation. Non-interactive use MUST pass `-y`/`--yes` (never pipe `yes`); with no stdin the prompt aborts cleanly.
   - `object:name` resolution is scoped to the model: `role` resolves `dcim.device_roles` on devices/VMs, `dcim.rack_roles` on racks, `ipam.roles` on prefixes/vlans. On `address`, `role` is a choice field - use `role=vip` (or `role:vip`, treated as the same literal).
-- `nbcli create <file.yml>` - create/update NetBox objects from YAML; nested objects and aliases are resolved using `nbcli/core/resolve_reference.yml`.
+- `nbcli create <file.yml> [--json]` - create/update NetBox objects from YAML; nested objects and aliases are resolved using `nbcli/core/resolve_reference.yml`. `--json` reports per-object `created`/`updated`/`unchanged`/`failed` operations plus summary counts.
 - `nbcli ipblocks <prefix> [--ongoing N] [--pick N] [--json]` - list free contiguous IP blocks in a prefix; `--pick N` prints the first N free IPs from one contiguous block.
 - `nbcli ipclaim <prefix> <fqdn> [--address IP] [--description TXT] [--status STATUS] [--json]` - claim the next free (or a given) IP in a prefix and set its `dns_name`; with netbox-dns IPAM coupling, managed A/PTR records are created automatically.
 - `nbcli shell [script] [-c cmd] [-s {python,ipython}] [-i]` - interactive shell preloaded with `Netbox`, `nbprint`, `nblogger`, and endpoint objects.
@@ -116,6 +118,19 @@ Search only records:
 ```bash
 nbcli search record pg-dev
 ```
+
+## Machine output and exit codes
+
+All `--json` flags print ONE uniform envelope - NOT a bare array:
+
+```json
+{"ok": true, "output_version": 1, "command": "filter",
+ "data": {...}, "warnings": [], "errors": []}
+```
+
+- Check `ok`/`errors`, don't scrape stderr. Read shape: `data.results` + `count`/`returned`/`truncated`/`limit`/`model`. Mutation shape: `data.operations` + `data.summary` (created/updated/unchanged/deleted/failed). Search results carry `_nbcli_type`.
+- Semantic exit codes: `0` ok, `1` internal, `2` invalid input, `3` auth (401/403), `4` not found, `5` conflict/aborted action, `6` partial mutation failure, `7` filter validation failure, `130` interrupt. `errors[0].type` gives the machine name.
+- Runtime failures emit the same envelope with `ok:false`; `data` may contain partial operations.
 
 ## Views and output
 

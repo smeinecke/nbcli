@@ -15,6 +15,7 @@ nav:
     - filter: commands/filter.md
     - create: commands/create.md
     - export: commands/export.md
+    - schema: commands/schema.md
     - ipblocks: commands/ipblocks.md
     - ipclaim: commands/ipclaim.md
     - shell: commands/shell.md
@@ -23,6 +24,8 @@ nav:
     - Command: extend/commands.md
   - Reference:
     - Environment Variables: reference/envars.md
+    - Machine Output: reference/machine-output.md
+    - Exit Codes: reference/exit-codes.md
     - Create Examples: reference/create-examples.md
     - nbprint(): reference/nbprint.md
   - Testing: test-env.md

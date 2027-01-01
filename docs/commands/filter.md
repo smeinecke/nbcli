@@ -6,7 +6,7 @@ usage: nbcli filter [-h] [-v] [-q] [--json | --detail] [--view VIEW]
                     [--cols COLS [COLS ...]] [--sort FIELD [FIELD ...]]
                     [--delim SEP] [--nh] [--dl] [-a | -c | -D |
                     --ud UD [UD ...] | --de DE [DE ...]] [-y] [--pre PRE]
-                    model [args ...]
+                    [--no-validate] model [args ...]
 
 Filter Netbox objects by searchterm and object properties.
 
@@ -41,6 +41,7 @@ options:
   -y, --yes             Do not prompt for confirmation on delete/update.
   --pre, --stdin-prefix PRE
                         Prefix to add to stdin args.
+  --no-validate         Disable schema-based filter parameter validation.
 
 Filter Netbox objects by a searchterm and object properties.
 
@@ -112,13 +113,22 @@ nbcli filter device serial=123456
 
 !!! warning
     NetBox **silently discards** filter parameters that an endpoint does not
-    accept - no error is returned. `nbcli filter address device_role=x` does
-    not fail; it returns *every* IP address because `device_role` is not a
-    valid `ipam.ip_addresses` filter. On large datasets this can also cause
-    gateway timeouts.
+    accept - no error is returned. `nbcli filter address device_role=x`
+    would return *every* IP address because `device_role` is not a valid
+    `ipam.ip_addresses` filter.
 
-    Check the valid filter fields for an endpoint in your NetBox instance's
-    API docs (`https://your.netbox.url/api/docs/`) when results look wrong.
+    nbcli protects against this by default: keyword filters (and freeform
+    `q`-style search terms) are validated against the connected instance's
+    OpenAPI schema **before** the endpoint query runs. An invalid filter
+    exits with code `7` and a `filter_validation_error` listing the valid
+    parameters - inspect them with `nbcli schema <model> --json`.
+
+    - If schema metadata is unavailable, validation is skipped with a
+      warning and the command proceeds (warn-and-continue, never fail-closed).
+    - Dynamic custom-field filters (`cf_*`) are always exempt.
+    - Disable per-call with `--no-validate`, or globally via
+      `nbcli.validate_filters: false` in `user_config.yml`
+      (`NBCLI_NBCLI_VALIDATE_FILTERS=false`).
 
     Watch for similarly-named but distinct endpoints - e.g. device interfaces
     are `interface` (`dcim.interfaces`) while VM interfaces are
@@ -285,17 +295,23 @@ command are displayed.
 
 ### --json
 
-Display results as json string. Output should be similar (but may not be
-exactly the same) as the contents from the `results` field when accessing the
-Netbox API directly.
+Prints the uniform [machine-output envelope](../reference/machine-output.md):
+`{ok, output_version, command, data, warnings, errors}`. Records live under
+`data.results` and are similar to the `results` field of the NetBox API; `data`
+also carries `model`, `count`, `returned`, `truncated`, and `limit` so callers
+know whether they saw the full set. Update/delete modes use the mutation shape
+(`data.operations` + `data.summary`).
 
-When `--cols` is given, each object in the json array only contains the
+When `--cols` is given, each object in `data.results` only contains the
 requested attributes (attribute paths like `vlan.vid` and `tags:0` work here
 too). Missing attributes are emitted as `null`.
 
 ```
 $ nbcli filter address '10.30.80.' --json --cols address dns_name
-[{"address": "10.30.80.1/25", "dns_name": "opn-k8s-prod-01.example.com"}, ...]
+{"command":"filter","data":{"model":"ipam.ip_addresses","count":4,"returned":4,
+"limit":50,"truncated":false,"results":[{"address":"10.30.80.1/25",
+"dns_name":"opn-k8s-prod-01.example.com"}, ...]},"errors":[],"ok":true,
+"output_version":1,"warnings":[]}
 ```
 
 ### --detail  

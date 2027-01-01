@@ -11,6 +11,15 @@ nbcli:
   # Limit results returned from filter and search commands. Set to 0 to disable.
   filter_limit: 50
 
+  # Validate filter parameters against the connected NetBox schema when available.
+  validate_filters: true
+
+  # Cache OpenAPI/OPTIONS schema metadata under <nbcli_dir>/cache.
+  schema_cache: true
+
+  # Schema cache lifetime in seconds. Stale cache is used as a fallback.
+  schema_cache_ttl: 86400
+
   # Number of working if threading is enabled
 #  max_workers: 10
 

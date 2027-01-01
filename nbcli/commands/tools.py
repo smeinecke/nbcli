@@ -1,12 +1,13 @@
 """Define Classes and Functions for use by commands."""
 
+from nbcli.core.schema import validate_endpoint_filters
 from nbcli.core.utils import ResMgr, app_model_by_loc, assign_write_value, is_write_path
 
 
 class NbArgs:
     """Convert list of strings as passed by argparse to a format pynetbox can use."""
 
-    def __init__(self, netbox, kwargs=None, action="get", model=None):
+    def __init__(self, netbox, kwargs=None, action="get", model=None, validate=False):
         """Initialize NbArgs object.
 
         'model' is the loc string or ResMgr of the endpoint being acted on.
@@ -22,6 +23,7 @@ class NbArgs:
         self.kwargs = kwargs or {}
         self.action = action
         self.failed = False
+        self._validate_filters = bool(validate)
 
         if isinstance(model, ResMgr):
             self._model_res = model
@@ -68,9 +70,19 @@ class NbArgs:
         first_kwargs = None
 
         for res in resol.split("~"):
-            constraints = NbArgs(self._nb, action=self.action, model=self._model_res)
+            constraints = NbArgs(
+                self._nb,
+                action=self.action,
+                model=self._model_res,
+                validate=self._validate_filters,
+            )
             constraints.proc(*constraint_items)
-            nba = NbArgs(self._nb, action=action, model=self._model_res)
+            nba = NbArgs(
+                self._nb,
+                action=action,
+                model=self._model_res,
+                validate=self._validate_filters,
+            )
             ret = nba.resolve(*res.split(":", 1), kwargs=constraints.kwargs)
             if not ret:
                 self.failed = True
@@ -190,10 +202,23 @@ class NbArgs:
                 key: list(value) if isinstance(value, list) else value
                 for key, value in kwargs.items()
             }
-        nba = NbArgs(self._nb, kwargs=query_kwargs, model=res)
+        nba = NbArgs(
+            self._nb,
+            kwargs=query_kwargs,
+            model=res,
+            validate=self._validate_filters,
+        )
         nba.proc(*args)
         for arg in nba.args:
             nba.update(res.lookup, arg)
+
+        if self._validate_filters and nba:
+            validate_endpoint_filters(
+                self._nb,
+                res.model,
+                nba.kwargs,
+                logger=self._logger,
+            )
 
         if not nba:
             # Nothing to filter on - a bare filter() would return every
