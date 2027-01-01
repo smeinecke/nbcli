@@ -8,6 +8,8 @@ import sys
 from pydoc import getdoc
 from textwrap import dedent
 from nbcli.core.config import get_session
+from nbcli.core.errors import CommandExit, EXIT_ERROR, EXIT_INTERRUPTED, exception_metadata
+from nbcli.core.output import LogCapture, error_object, print_json_envelope
 from nbcli.views.tools import nbprint
 
 
@@ -131,6 +133,10 @@ class BaseSubCommand:
         self.args = args
         self.logger = logging.getLogger("nbcli." + self.name)
         self._set_log_level_()
+        capture = LogCapture()
+        self._log_capture = capture
+        nbcli_logger = logging.getLogger("nbcli")
+        nbcli_logger.addHandler(capture)
         try:
             self.netbox = get_session()
             if self.view_options:
@@ -149,9 +155,30 @@ class BaseSubCommand:
             self.logger.debug(args)
 
             self.run()
+        except CommandExit as e:
+            self._emit_json_error(
+                e.kind,
+                e.message,
+                e.exit_code,
+                details=e.details,
+                data=e.data,
+                capture=capture,
+            )
+            raise
+        except SystemExit as e:
+            exit_code = e.code if isinstance(e.code, int) else EXIT_ERROR
+            if exit_code != 0:
+                self._emit_json_error(
+                    "command_exit",
+                    f"Command exited with status {exit_code}",
+                    exit_code,
+                    capture=capture,
+                )
+            raise
         except Exception as e:
             from traceback import print_tb
 
+            kind, exit_code, details = exception_metadata(e)
             self.logger.critical("%s: %s", type(e).__name__, str(e))
 
             if self.logger.parent.level <= 10:
@@ -164,10 +191,57 @@ class BaseSubCommand:
                 print("\n*** Entering debugger! (type '?' for help, or 'q' to quit) ***\n")
                 post_mortem()
 
-            sys.exit(1)
+            self._emit_json_error(
+                kind,
+                e,
+                exit_code,
+                details=details,
+                data=getattr(e, "data", None),
+                capture=capture,
+            )
+            sys.exit(exit_code)
         except KeyboardInterrupt:
             self.logger.warning("Interrupted by user.")
-            sys.exit(130)
+            self._emit_json_error(
+                "interrupted",
+                "Interrupted by user.",
+                EXIT_INTERRUPTED,
+                capture=capture,
+            )
+            sys.exit(EXIT_INTERRUPTED)
+        finally:
+            nbcli_logger.removeHandler(capture)
+
+    def _emit_json_error(
+        self,
+        kind,
+        message,
+        exit_code,
+        details=None,
+        data=None,
+        capture=None,
+    ):
+        """Emit the uniform JSON error document when --json was requested."""
+        if not getattr(self.args, "json", False):
+            return
+        errors = [error_object(kind, message, exit_code, details)]
+        print_json_envelope(
+            self.name,
+            ok=False,
+            data=data,
+            warnings=capture.entries() if capture else [],
+            errors=errors,
+        )
+
+    def emit_json(self, data):
+        """Print a successful uniform JSON document for this command."""
+        capture = getattr(self, "_log_capture", None)
+        print_json_envelope(
+            self.name,
+            ok=True,
+            data=data,
+            warnings=capture.entries() if capture else [],
+        )
 
     def _set_log_level_(self):
         """Set the loglevel based on the arguments passed."""
@@ -186,10 +260,28 @@ class BaseSubCommand:
         self.logger.parent.setLevel(level)
         self.logger.root.setLevel(level)
 
-    def fail(self, message, *args):
-        """Log a fatal command error and exit unsuccessfully."""
+    def fail(
+        self,
+        message,
+        *args,
+        kind="command_error",
+        exit_code=EXIT_ERROR,
+        details=None,
+        data=None,
+    ):
+        """Log a fatal command error and exit with semantic error metadata."""
         self.logger.critical(message, *args)
-        raise SystemExit(1)
+        try:
+            rendered = message % args if args else message
+        except (TypeError, ValueError):
+            rendered = str(message)
+        raise CommandExit(
+            rendered,
+            exit_code=exit_code,
+            kind=kind,
+            details=details,
+            data=data,
+        )
 
     def setup(self):
         """Define additional parser options for sub command."""

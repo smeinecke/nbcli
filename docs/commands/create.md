@@ -2,7 +2,7 @@
 
 ```
 $ nbcli create -h
-usage: nbcli create [-h] [-v] [-q] file
+usage: nbcli create [-h] [-v] [-q] [--json] file
 
 Create and/or Update objects defined in YAML file.
 
@@ -13,6 +13,7 @@ optional arguments:
   -h, --help     show this help message and exit
   -v, --verbose  Show more logging messages
   -q, --quiet    Show fewer logging messages
+  --json         Display mutation results as a JSON envelope.
 
 Run command.
 
@@ -101,4 +102,16 @@ prefix:10.0.9.0/24:
   status: active
   address:10.0.9.1/24:
     dns_name: host2.example.com
-``` 
+```
+
+### JSON output
+
+`nbcli create file.yml --json` prints the uniform
+[machine-output envelope](../reference/machine-output.md) with the mutation
+shape: `data.operations` lists every object action
+(`created`/`updated`/`unchanged`/`failed` with `model`, `id`, `display`,
+`lookup`) and `data.summary` counts them. Write payloads are never echoed.
+
+If a document fails mid-sequence, the error document's `data` contains the
+already-recorded operations and the exit code is `6` (partial failure) when at
+least one mutation completed. See [Exit Codes](../reference/exit-codes.md).

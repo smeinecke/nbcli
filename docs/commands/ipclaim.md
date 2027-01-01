@@ -37,3 +37,11 @@ Usage Examples:
 - Claim with a description:
   $ nbcli ipclaim 192.168.1.0/24 host3.example.com --description "web server"
 ```
+
+## JSON output
+
+`--json` prints the [uniform envelope](../reference/machine-output.md) with the
+mutation shape: `data.operations`/`data.summary` record the created address,
+plus top-level `id`, `address`, `dns_name`. Failures map to semantic
+[exit codes](../reference/exit-codes.md) — invalid input `2`, prefix not found
+`4`, FQDN/address already claimed `5`.

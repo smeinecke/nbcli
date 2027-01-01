@@ -1,11 +1,16 @@
 """Sub command to find unused and ongoing IP blocks in a subnet."""
 
 import ipaddress
-import json
 from argparse import ArgumentTypeError
 
 from pynetbox.core.query import RequestError
 from nbcli.commands.base import BaseSubCommand
+from nbcli.core.errors import (
+    EXIT_CONFLICT,
+    EXIT_INVALID_INPUT,
+    EXIT_NOT_FOUND,
+    exception_metadata,
+)
 from nbcli.core.ipam import find_free_blocks, resolve_prefix, used_address_ints
 from nbcli.core.utils import rend_table
 
@@ -82,7 +87,12 @@ class IpBlocksSubCommand(BaseSubCommand):
         try:
             network = ipaddress.ip_network(self.args.prefix, strict=False)
         except ValueError as exc:
-            self.fail("Invalid prefix: %s", exc)
+            self.fail(
+                "Invalid prefix: %s",
+                exc,
+                kind="invalid_input",
+                exit_code=EXIT_INVALID_INPUT,
+            )
 
         if network.num_addresses > self.args.limit:
             self.fail(
@@ -90,26 +100,35 @@ class IpBlocksSubCommand(BaseSubCommand):
                 network,
                 network.num_addresses,
                 self.args.limit,
+                kind="invalid_input",
+                exit_code=EXIT_INVALID_INPUT,
             )
 
         try:
             nb_prefix = resolve_prefix(self.netbox, network)
         except (RequestError, ValueError) as exc:
-            self.fail("Error querying NetBox for prefix %s: %s", network, exc)
+            self._fail_exception("Error querying NetBox for prefix %s: %s", network, exc)
 
         if nb_prefix is None:
-            self.fail("Prefix %s not found in NetBox", network)
+            self.fail(
+                "Prefix %s not found in NetBox",
+                network,
+                kind="not_found",
+                exit_code=EXIT_NOT_FOUND,
+            )
 
         self.logger.info("Found prefix %s (%s)", nb_prefix, nb_prefix.id)
 
         try:
             used = used_address_ints(self.netbox, network, vrf=getattr(nb_prefix, "vrf", None))
         except RequestError as exc:
-            self.fail("Error querying addresses in %s: %s", network, exc)
+            self._fail_exception("Error querying addresses in %s: %s", network, exc)
 
         hosts = list(network.hosts())
         if not hosts:
             self.logger.warning("No usable hosts in %s", network)
+            if self.args.json:
+                self.emit_json(self._json_data(network, []))
             return
 
         blocks = find_free_blocks(hosts, used)
@@ -119,7 +138,7 @@ class IpBlocksSubCommand(BaseSubCommand):
             blocks = [b for b in blocks if b["size"] >= min_count]
 
         if self.args.pick:
-            self._print_pick(blocks)
+            self._print_pick(network, blocks)
             return
 
         if not blocks:
@@ -128,14 +147,49 @@ class IpBlocksSubCommand(BaseSubCommand):
                 "ongoing" if min_count else "unused",
                 network,
             )
+            if self.args.json:
+                self.emit_json(self._json_data(network, []))
             return
 
         if self.args.json:
-            print(json.dumps(blocks))
+            self.emit_json(self._json_data(network, blocks))
         else:
             self._print_table(blocks)
 
-    def _print_pick(self, blocks):
+    def _json_data(self, network, blocks=None, addresses=None):
+        """Return ipblocks data for the uniform JSON envelope."""
+        data = {
+            "prefix": str(network),
+            "limit": self.args.limit,
+            "ongoing": self.args.ongoing,
+            "pick": self.args.pick,
+        }
+        if addresses is not None:
+            data.update(
+                {
+                    "count": len(addresses),
+                    "returned": len(addresses),
+                    "addresses": addresses,
+                }
+            )
+        else:
+            blocks = blocks or []
+            data.update(
+                {
+                    "count": len(blocks),
+                    "returned": len(blocks),
+                    "results": blocks,
+                }
+            )
+        return data
+
+    def _fail_exception(self, message, *args):
+        """Fail with semantic metadata mapped from the trailing exception."""
+        exc = args[-1]
+        kind, exit_code, details = exception_metadata(exc)
+        self.fail(message, *args, kind=kind, exit_code=exit_code, details=details)
+
+    def _print_pick(self, network, blocks):
         """Print the first COUNT free IPs taken from one contiguous block."""
         count = self.args.pick
         picked = []
@@ -146,10 +200,16 @@ class IpBlocksSubCommand(BaseSubCommand):
                 break
 
         if not picked:
-            self.fail("No block with %s consecutive free IPs found", count)
+            self.fail(
+                "No block with %s consecutive free IPs found",
+                count,
+                kind="conflict",
+                exit_code=EXIT_CONFLICT,
+                data=self._json_data(network, blocks),
+            )
 
         if self.args.json:
-            print(json.dumps(picked))
+            self.emit_json(self._json_data(network, addresses=picked))
         else:
             print("\n".join(picked))
 

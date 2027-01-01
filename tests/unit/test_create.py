@@ -1,6 +1,9 @@
 """Unit tests for the create (Upsert) subcommand."""
 
+import argparse
+import json
 import logging
+import types
 from importlib.resources import files
 from unittest.mock import MagicMock, call, patch
 
@@ -8,7 +11,7 @@ import yaml
 
 import pytest
 
-from nbcli.commands.create import Upsert, load_create_yaml
+from nbcli.commands.create import CreateSubCommand, Upsert, load_create_yaml
 from nbcli.core.utils import ResMgr
 
 _RESDICT = yaml.safe_load((files("nbcli.core") / "resolve_reference.yml").read_text())
@@ -677,3 +680,70 @@ def test_duplicate_yaml_keys_are_invalid_input():
     """Duplicate mapping keys must not silently discard part of a create file."""
     with pytest.raises(ValueError, match="Duplicate YAML key"):
         list(load_create_yaml("region:\n- name: one\nregion:\n- name: two\n"))
+
+
+def _create_command(argv):
+    """Build a create command parser and parse the given argv."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = CreateSubCommand(subparsers)
+    return command, parser.parse_args(argv)
+
+
+def test_create_json_emits_mutation_envelope(tmp_path, monkeypatch, capsys):
+    """create --json reports each upsert operation and summary counts."""
+    create_file = tmp_path.joinpath("objects.yml")
+    create_file.write_text("device:\n- name: web-1\n  site: 7\n")
+    command, args = _create_command(["create", str(create_file), "--json"])
+    netbox = _netbox()
+    created = types.SimpleNamespace(id=10, name="web-1")
+    netbox.dcim.devices.filter.return_value = []
+    netbox.dcim.devices.create.return_value = created
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["command"] == "create"
+    assert payload["errors"] == []
+    assert payload["data"]["summary"] == {
+        "created": 1,
+        "updated": 0,
+        "unchanged": 0,
+        "deleted": 0,
+        "failed": 0,
+    }
+    assert payload["data"]["operations"] == [
+        {
+            "model": "dcim.devices",
+            "id": 10,
+            "display": "web-1",
+            "lookup": "web-1",
+            "action": "created",
+            "error": None,
+        }
+    ]
+
+
+def test_create_json_partial_failure_exit(tmp_path, monkeypatch, capsys):
+    """A failed object after a completed upsert exits 6 with partial results."""
+    create_file = tmp_path.joinpath("objects.yml")
+    create_file.write_text("device:\n- name: web-1\n- name: web-2\n")
+    command, args = _create_command(["create", str(create_file), "--json"])
+    netbox = _netbox()
+    first = types.SimpleNamespace(id=10, name="web-1")
+    netbox.dcim.devices.filter.return_value = []
+    netbox.dcim.devices.create.side_effect = [first, RuntimeError("write rejected")]
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    with pytest.raises(SystemExit) as excinfo:
+        command._pre_run_(args)
+
+    assert excinfo.value.code == 6
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["errors"][0]["type"] == "partial_failure"
+    assert payload["data"]["summary"]["created"] == 1
+    assert payload["data"]["summary"]["failed"] == 1
+    assert payload["data"]["operations"][1]["error"] == "write rejected"

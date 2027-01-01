@@ -133,30 +133,33 @@ types to return results.
 
 ## JSON output
 
-The `--json` flag returns a machine-readable JSON array of all matching records.
-This is useful for agents, shell scripts, or any automation that needs to parse
-search results.
-
-Each record in the JSON output is a NetBox object with an extra `_nbcli_type`
-field that identifies which object type the record belongs to. This makes it easy
-to tell mixed search results apart.
+The `--json` flag prints the uniform
+[machine-output envelope](../reference/machine-output.md). All matching records
+are in `data.results`; each carries an extra `_nbcli_type` field identifying its
+object type. `data.types` gives per-type `count`, `returned`, `truncated`, and
+`error` metadata.
 
 ```bash
 $ nbcli search dmi01 --json | python3 -m json.tool
-[
-  {
-    "_nbcli_type": "device",
-    "id": 1,
-    "name": "dmi01-akron-pdu01",
-    "...": "..."
+{
+  "ok": true,
+  "output_version": 1,
+  "command": "search",
+  "data": {
+    "searchterm": "dmi01",
+    "count": 2,
+    "types": [
+      {"model": "device", "count": 2, "returned": 2, "limit": 50,
+       "truncated": false, "error": null, "error_type": null}
+    ],
+    "results": [
+      {"_nbcli_type": "device", "id": 1, "name": "dmi01-akron-pdu01", "...": "..."},
+      {"_nbcli_type": "device", "id": 2, "name": "dmi01-akron-rtr01", "...": "..."}
+    ]
   },
-  {
-    "_nbcli_type": "device",
-    "id": 2,
-    "name": "dmi01-akron-rtr01",
-    "...": "..."
-  }
-]
+  "warnings": [],
+  "errors": []
+}
 ```
 
 !!! info

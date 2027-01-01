@@ -1,12 +1,13 @@
 """Unit tests for the search subcommand."""
 
 import argparse
+import json
 import logging
 import types
 from unittest.mock import MagicMock
 
 from pynetbox.core.query import Request, RequestError
-from pynetbox.core.response import RecordSet
+from pynetbox.core.response import Record, RecordSet
 
 from nbcli.commands.search import SearchSubCommand
 
@@ -109,3 +110,66 @@ def test_keyboard_interrupt_exits_nonzero(monkeypatch):
         assert exc.code != 0
     else:
         raise AssertionError("interrupt did not terminate the command")
+
+
+def test_search_json_emits_read_envelope(monkeypatch, capsys):
+    """search --json returns typed records with per-model result metadata."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = SearchSubCommand(subparsers)
+    args = parser.parse_args(["search", "device", "web", "--json"])
+    netbox = MagicMock(name="netbox")
+    netbox.threading = False
+    netbox.nbcli.conf = types.SimpleNamespace(nbcli={"filter_limit": 0})
+    netbox.nbcli.rm.get.return_value.model = "dcim.devices"
+    netbox.nbcli.rm.get.return_value.literal = ()
+    netbox.dcim.devices.filter.return_value = [
+        Record({"id": 3, "name": "web-1"}, None, None)
+    ]
+    netbox.dcim.devices.count.return_value = 1
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    command._pre_run_(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["command"] == "search"
+    assert payload["data"]["count"] == 1
+    assert payload["data"]["types"] == [
+        {
+            "model": "device",
+            "count": 1,
+            "returned": 1,
+            "limit": None,
+            "truncated": False,
+            "error": None,
+            "error_type": None,
+        }
+    ]
+    assert payload["data"]["results"][0]["name"] == "web-1"
+    assert payload["data"]["results"][0]["_nbcli_type"] == "device"
+
+
+def test_search_unknown_type_json_exits_invalid_input(monkeypatch, capsys):
+    """An explicitly requested unknown search type is structured invalid input."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = SearchSubCommand(subparsers)
+    args = parser.parse_args(["search", "not-a-model", "web", "--json"])
+    netbox = MagicMock(name="netbox")
+    netbox.threading = False
+    netbox.nbcli.conf = types.SimpleNamespace(nbcli={})
+    monkeypatch.setattr("nbcli.commands.base.get_session", lambda: netbox)
+
+    try:
+        command._pre_run_(args)
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("unknown search type unexpectedly succeeded")
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["errors"][0]["type"] == "invalid_input"
+    assert payload["errors"][0]["exit_code"] == 2
+    assert payload["data"]["types"][0]["error_type"] == "invalid_input"

@@ -2,6 +2,14 @@
 
 import yaml
 from nbcli.core.choices import ChoiceNormalizer
+from nbcli.core.errors import (
+    CommandExit,
+    EXIT_CONFLICT,
+    EXIT_INVALID_INPUT,
+    EXIT_PARTIAL_FAILURE,
+    exception_metadata,
+)
+from nbcli.core.output import OperationCollector
 from nbcli.core.utils import app_model_by_loc, assign_write_value, redact_sensitive
 from nbcli.commands.base import BaseSubCommand
 from nbcli.commands.tools import NbArgs
@@ -37,15 +45,19 @@ def load_create_yaml(text):
 class Upsert:
     """Create and/or Update objects defined in dict."""
 
-    def __init__(self, netbox, logger, model, data, res=None, parent=None):
+    def __init__(self, netbox, logger, model, data, res=None, parent=None, operations=None):
         """Initialize Upsert object."""
         assert (parent is None) or isinstance(parent, Upsert)
+
+        if operations is None and parent is not None:
+            operations = parent.operations
+        operations = operations or OperationCollector()
 
         if isinstance(data, list):
             for d in data:
                 if not isinstance(d, dict):
                     raise ValueError("non-mapping item for '%s': %r" % (model, d))
-                Upsert(netbox, logger, model, d, res=res, parent=parent)
+                Upsert(netbox, logger, model, d, res=res, parent=parent, operations=operations)
             return
 
         if not isinstance(data, dict):
@@ -56,6 +68,8 @@ class Upsert:
         self.model = model
         self.data = data
         self.parent = parent
+        self.operations = operations
+        self.lookup = None
 
         self.res = res or netbox.nbcli.rm.get(self.model.split(":")[0].rstrip("^"))
         assert self.res, f"Unknown model: {self.model}"
@@ -111,9 +125,13 @@ class Upsert:
     def _set_existing_obj(self, lookup_value, scope_by_parent):
         """Set self.obj when exactly one existing object matches the lookup."""
         result = self._find_existing(lookup_value, scope_by_parent)
-        assert len(result) <= 1, (
-            f"'{self.model}' matched {len(result)} objects - refine the lookup value"
-        )
+        if len(result) > 1:
+            raise CommandExit(
+                f"'{self.model}' matched {len(result)} objects - refine the lookup value",
+                kind="conflict",
+                exit_code=EXIT_CONFLICT,
+                details={"model": self.res.model, "lookup": lookup_value, "matches": len(result)},
+            )
         if result:
             self.obj = result[0]
 
@@ -137,6 +155,7 @@ class Upsert:
             # Pass the lookup value verbatim. Running it through NbArgs.proc()
             # would mangle values containing ':' or '=' (e.g. IPv6 addresses).
             _, kws = self.model.split(":", 1)
+            self.lookup = kws
             self._set_existing_obj(kws, scope_by_parent)
             if self.obj:
                 self.args = NbArgs(self.netbox, action="patch")
@@ -148,6 +167,7 @@ class Upsert:
         else:
             lookup_value = self.data.get(self.res.lookup)
             if self._lookup_ready(lookup_value):
+                self.lookup = lookup_value
                 self._set_existing_obj(lookup_value, scope_by_parent)
             action = "patch" if self.obj else "post"
             self.args = NbArgs(self.netbox, action=action)
@@ -155,19 +175,41 @@ class Upsert:
 
     def action(self):
         """Perform the create or update action for defined object."""
-        for key, value in self.data.items():
-            self.proc_data_items(key, value)
+        try:
+            for key, value in self.data.items():
+                self.proc_data_items(key, value)
 
-        if self.obj:
-            self.logger.info(
-                "Updating %s with data: %s", str(self.obj), str(redact_sensitive(self.args.kwargs))
+            if self.obj:
+                self.logger.info(
+                    "Updating %s with data: %s",
+                    str(self.obj),
+                    str(redact_sensitive(self.args.kwargs)),
+                )
+                changed = self.obj.update(self.args.kwargs)
+                action = "updated" if changed else "unchanged"
+            else:
+                self.logger.info(
+                    "Creating %s with data: %s",
+                    self.res.alias,
+                    str(redact_sensitive(self.args.kwargs)),
+                )
+                self.obj = self.ep.create(**self.args.kwargs)
+                action = "created"
+            self.operations.add(
+                self.res.model,
+                action,
+                obj=self.obj,
+                lookup=self.lookup,
             )
-            self.obj.update(self.args.kwargs)
-        else:
-            self.logger.info(
-                "Creating %s with data: %s", self.res.alias, str(redact_sensitive(self.args.kwargs))
+        except Exception as exc:
+            self.operations.add(
+                self.res.model,
+                "failed",
+                obj=self.obj,
+                lookup=self.lookup,
+                error=exc,
             )
-            self.obj = self.ep.create(**self.args.kwargs)
+            raise
 
     def _normalize_choice_value(self, key, value):
         """Map a choice field display label back to its API value."""
@@ -341,7 +383,15 @@ class Upsert:
         for child in self.children:
             model, data, res = child
 
-            Upsert(self.netbox, self.logger, model, data, res=res, parent=self)
+            Upsert(
+                self.netbox,
+                self.logger,
+                model,
+                data,
+                res=res,
+                parent=self,
+                operations=self.operations,
+            )
 
 
 class CreateSubCommand(BaseSubCommand):
@@ -354,6 +404,9 @@ class CreateSubCommand(BaseSubCommand):
     def setup(self):
         """Add file argument to create subcommand."""
         self.parser.add_argument("file", type=str, help="YAML file.")
+        self.parser.add_argument(
+            "--json", action="store_true", help="Display mutation results as a JSON envelope."
+        )
 
     def run(self):
         """Run command.
@@ -371,15 +424,52 @@ class CreateSubCommand(BaseSubCommand):
             self.logger.debug("Reading yaml file")
             data_stream = load_create_yaml(fh.read())
 
-        for data in data_stream:
-            if not data:
-                # empty document (e.g. a trailing '---' in the file)
-                continue
-            if not isinstance(data, dict):
-                raise ValueError("non-mapping YAML document: %r" % (data,))
-            self.logger.debug(redact_sensitive(data))
-            for key, value in data.items():
-                assert self.netbox.nbcli.rm.get(key.split(":")[0].rstrip("^")), (
-                    f"Unknown model '{key.split(':')[0]}' in {self.args.file}"
-                )
-                Upsert(self.netbox, self.logger, key, value, parent=None)
+        operations = OperationCollector()
+        try:
+            for data in data_stream:
+                if not data:
+                    # empty document (e.g. a trailing '---' in the file)
+                    continue
+                if not isinstance(data, dict):
+                    raise ValueError("non-mapping YAML document: %r" % (data,))
+                self.logger.debug(redact_sensitive(data))
+                for key, value in data.items():
+                    model = key.split(":")[0].rstrip("^")
+                    res = self.netbox.nbcli.rm.get(model)
+                    if not res:
+                        self.fail(
+                            "Unknown model '%s' in %s",
+                            model,
+                            self.args.file,
+                            kind="invalid_input",
+                            exit_code=EXIT_INVALID_INPUT,
+                            data=operations.data(),
+                        )
+                    Upsert(
+                        self.netbox,
+                        self.logger,
+                        key,
+                        value,
+                        parent=None,
+                        operations=operations,
+                    )
+        except CommandExit as exc:
+            exc.data = operations.data()
+            raise
+        except Exception as exc:
+            kind, exit_code, details = exception_metadata(exc)
+            if operations.completed:
+                exit_code = EXIT_PARTIAL_FAILURE
+                kind = "partial_failure"
+            self.fail(
+                "%s: %s",
+                type(exc).__name__,
+                str(exc),
+                kind=kind,
+                exit_code=exit_code,
+                details=details,
+                data=operations.data(),
+            )
+
+        if self.args.json:
+            self.emit_json(operations.data())

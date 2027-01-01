@@ -2,7 +2,9 @@
 
 import argparse
 import ipaddress
+import json
 import logging
+import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -137,7 +139,7 @@ def test_ipclaim_rejects_used_address(caplog):
         with pytest.raises(SystemExit) as excinfo:
             command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 5
     command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "already in use" in caplog.text
 
@@ -154,7 +156,7 @@ def test_ipclaim_rejects_address_outside_prefix(caplog):
         with pytest.raises(SystemExit) as excinfo:
             command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 2
     command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "not in prefix" in caplog.text
 
@@ -171,7 +173,7 @@ def test_ipclaim_rejects_claimed_fqdn(caplog):
         with pytest.raises(SystemExit) as excinfo:
             command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 5
     command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "already claimed" in caplog.text
 
@@ -189,7 +191,7 @@ def test_ipclaim_network_addresses_not_usable(caplog):
             with pytest.raises(SystemExit) as excinfo:
                 command.run()
 
-        assert excinfo.value.code == 1
+        assert excinfo.value.code == 2
         command.netbox.ipam.ip_addresses.create.assert_not_called()
     assert "not a usable host" in caplog.text
 
@@ -247,7 +249,7 @@ def test_ipblocks_invalid_prefix_exits_nonzero():
     with pytest.raises(SystemExit) as excinfo:
         command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 2
 
 
 def test_ipclaim_invalid_prefix_exits_nonzero():
@@ -257,7 +259,7 @@ def test_ipclaim_invalid_prefix_exits_nonzero():
     with pytest.raises(SystemExit) as excinfo:
         command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 2
 
 
 def test_ipblocks_missing_prefix_exits_nonzero():
@@ -268,7 +270,7 @@ def test_ipblocks_missing_prefix_exits_nonzero():
     with pytest.raises(SystemExit) as excinfo:
         command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 4
 
 
 def test_ipblocks_pick_without_suitable_block_exits_nonzero(monkeypatch):
@@ -281,7 +283,7 @@ def test_ipblocks_pick_without_suitable_block_exits_nonzero(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         command.run()
 
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 5
 
 
 def test_ipclaim_assigns_prefix_vrf_to_claimed_address():
@@ -316,3 +318,50 @@ def test_used_addresses_are_scoped_to_prefix_vrf():
     netbox.ipam.ip_addresses.filter.reset_mock()
     used_address_ints(netbox, ipaddress.ip_network("192.168.1.0/24"), vrf=None)
     assert netbox.ipam.ip_addresses.filter.call_args.kwargs["vrf_id"] == "null"
+
+
+def test_ipblocks_json_envelope(capsys):
+    """ipblocks --json returns prefix context and structured free blocks."""
+    command = _command(IpBlocksSubCommand, ["192.168.1.0/29", "--json"])
+    command.netbox.ipam.prefixes.filter.return_value = [
+        types.SimpleNamespace(id=1, vrf=None)
+    ]
+    used = MagicMock()
+    used.address = "192.168.1.1/29"
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([used])
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["command"] == "ipblocks"
+    assert payload["data"]["prefix"] == "192.168.1.0/29"
+    assert payload["data"]["count"] == 1
+    assert payload["data"]["results"] == [
+        {"start": "192.168.1.2", "end": "192.168.1.6", "size": 5}
+    ]
+
+
+def test_ipclaim_json_envelope(capsys):
+    """ipclaim --json reports the created address as a mutation operation."""
+    command = _command(
+        IpClaimSubCommand,
+        ["192.168.1.0/24", "host-json.example.com", "--address", "192.168.1.7", "--json"],
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [
+        types.SimpleNamespace(id=1, vrf=None)
+    ]
+    command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([])]
+    result = types.SimpleNamespace(id=8, address="192.168.1.7/24")
+    command.netbox.ipam.ip_addresses.create.return_value = result
+    command.netbox.plugins.netbox_dns.records.filter.return_value = []
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["command"] == "ipclaim"
+    assert payload["data"]["id"] == 8
+    assert payload["data"]["address"] == "192.168.1.7/24"
+    assert payload["data"]["summary"]["created"] == 1
+    assert payload["data"]["operations"][0]["action"] == "created"

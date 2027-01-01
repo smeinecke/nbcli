@@ -34,3 +34,11 @@ Usage Examples:
 - Return results as json:
   $ nbcli ipblocks 192.168.1.0/24 --json
 ```
+
+## JSON output
+
+`--json` prints the [uniform envelope](../reference/machine-output.md). `data`
+carries `prefix`, `limit`, `ongoing`, `pick`, `count`, `returned`, and either
+`results` (free blocks as `{start, end, size}`) or `addresses` (for `--pick`).
+Failures (invalid prefix `2`, prefix not found `4`, no suitable block `5`) map
+to semantic [exit codes](../reference/exit-codes.md).
