@@ -231,6 +231,111 @@ def _api_post(path, payload):
         return json.load(resp)
 
 
+def _api_delete(path):
+    """DELETE a NetBox API object by path."""
+    req = urllib.request.Request(
+        f"{NETBOX_URL}/api/{path}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {NETBOX_TOKEN}"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status
+
+
+def _delete_addresses(dns_name):
+    """Remove any ip addresses with the given dns_name (test cleanup)."""
+    for obj in _api_get("ipam/ip-addresses/", {"dns_name": dns_name})["results"]:
+        _api_delete(f"ipam/ip-addresses/{obj['id']}/")
+
+
+def _ensure_prefix(prefix, description=""):
+    """Create the prefix if absent; tolerate reruns against the same NetBox."""
+    existing = _api_get("ipam/prefixes/", {"prefix": prefix, "vrf_id": "null"})
+    if existing["count"] == 0:
+        _api_post("ipam/prefixes/", {"prefix": prefix, "status": "active",
+                                     "description": description})
+
+
+def test_ipclaim_reuse_existing_and_conflicts(nbcli_env):
+    """ipclaim is idempotent with --reuse-existing and conflicts without it."""
+    _ensure_prefix("10.77.0.0/24")
+    _delete_addresses("itest1.example.com")
+
+    first = _run_nbcli(nbcli_env, "ipclaim", "10.77.0.0/24", "itest1.example.com", "--json")
+    data = json.loads(first.stdout)["data"]
+    assert data["operations"][0]["action"] == "created"
+    claimed_id = data["id"]
+
+    # idempotent retry returns the same claim as unchanged
+    again = _run_nbcli(
+        nbcli_env, "ipclaim", "10.77.0.0/24", "itest1.example.com", "--reuse-existing", "--json"
+    )
+    again_data = json.loads(again.stdout)["data"]
+    assert again_data["operations"][0]["action"] == "unchanged"
+    assert again_data["id"] == claimed_id
+
+    # without the flag it is a conflict
+    conflict = _run_nbcli(
+        nbcli_env, "ipclaim", "10.77.0.0/24", "itest1.example.com", "--json", check=False
+    )
+    assert conflict.returncode == 5
+    err = json.loads(conflict.stdout)["errors"][0]
+    assert err["details"]["reason"] == "fqdn_already_claimed"
+
+    # mismatched --address under --reuse-existing is a distinct conflict
+    mismatch = _run_nbcli(
+        nbcli_env,
+        "ipclaim", "10.77.0.0/24", "itest1.example.com",
+        "--reuse-existing", "--address", "10.77.0.9",
+        "--json", check=False,
+    )
+    assert mismatch.returncode == 5
+    err = json.loads(mismatch.stdout)["errors"][0]
+    assert err["details"]["reason"] == "address_mismatch"
+
+
+def test_ipclaim_server_side_allocation_distinct(nbcli_env):
+    """Two sequential claims get distinct addresses via server allocation."""
+    _ensure_prefix("10.78.0.0/24")
+    _delete_addresses("alloc-a.example.com")
+    _delete_addresses("alloc-b.example.com")
+    addresses = set()
+    for name in ("alloc-a.example.com", "alloc-b.example.com"):
+        result = _run_nbcli(
+            nbcli_env, "ipclaim", "10.78.0.0/24", name, "--reuse-existing", "--json"
+        )
+        addresses.add(json.loads(result.stdout)["data"]["address"])
+    assert len(addresses) == 2
+
+
+def test_prefixclaim_allocate_and_reuse(nbcli_env):
+    """prefixclaim allocates a child prefix and re-runs as unchanged."""
+    _ensure_prefix("10.80.0.0/16")
+    # remove leftover children from earlier runs so the create is fresh
+    for child in _api_get("ipam/prefixes/", {"within": "10.80.0.0/16"})["results"]:
+        _api_delete(f"ipam/prefixes/{child['id']}/")
+
+    created = _run_nbcli(
+        nbcli_env,
+        "prefixclaim", "10.80.0.0/16",
+        "--length", "24", "--description", "itest-dc1", "--json",
+    )
+    data = json.loads(created.stdout)["data"]
+    assert data["operations"][0]["action"] == "created"
+    prefix_id = data["id"]
+    assert data["prefix"].endswith("/24")
+
+    again = _run_nbcli(
+        nbcli_env,
+        "prefixclaim", "10.80.0.0/16",
+        "--length", "24", "--description", "itest-dc1",
+        "--reuse-existing", "--json",
+    )
+    again_data = json.loads(again.stdout)["data"]
+    assert again_data["operations"][0]["action"] == "unchanged"
+    assert again_data["id"] == prefix_id
+
+
 def test_create_dry_run_writes_nothing(nbcli_env, tmp_path):
     """create --dry-run reports would_create and leaves NetBox untouched."""
     yml = tmp_path / "dryrun.yml"

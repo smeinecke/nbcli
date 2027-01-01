@@ -76,30 +76,44 @@ def test_ipclaim_parser_options():
         assert option in option_strings
 
 
+def _prefix_mock(command, prefix_id=1, vrf=None):
+    """Build a prefix mock wired to the command's api/http_session mocks."""
+    prefix = MagicMock(id=prefix_id)
+    prefix.vrf = vrf
+    prefix.endpoint = command.netbox.ipam.prefixes
+    prefix.api = command.netbox
+    return prefix
+
+
+def _available_ips_response(command, created):
+    """Make the mocked http_session answer an available-ips POST."""
+    response = MagicMock()
+    response.ok = True
+    response.json.return_value = created
+    command.netbox.http_session.post.return_value = response
+
+
 def test_ipclaim_creates_first_free(capsys):
-    """ipclaim without --address creates the first free host address."""
+    """ipclaim without --address allocates the first free host server-side."""
     command = _command(
         IpClaimSubCommand,
         ["192.168.1.0/24", "host1.example.com", "--description", "test host"],
     )
-    command.netbox.ipam.prefixes.filter.return_value = [MagicMock(id=1)]
-    used = MagicMock()
-    used.address = "192.168.1.1/24"
-    command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([used])]
-    result = MagicMock()
-    result.id = 42
-    result.address = "192.168.1.2/24"
-    command.netbox.ipam.ip_addresses.create.return_value = result
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([])
+    _available_ips_response(command, {"id": 42, "address": "192.168.1.2/24"})
     command.netbox.plugins.netbox_dns.records.filter.return_value = iter([MagicMock()])
 
     command.run()
 
-    command.netbox.ipam.ip_addresses.create.assert_called_once_with(
-        address="192.168.1.2/24",
-        dns_name="host1.example.com",
-        status="active",
-        description="test host",
-    )
+    command.netbox.ipam.ip_addresses.create.assert_not_called()
+    args, kwargs = command.netbox.http_session.post.call_args
+    assert "available-ips" in args[0]
+    assert kwargs["json"] == {
+        "dns_name": "host1.example.com",
+        "status": "active",
+        "description": "test host",
+    }
     assert "192.168.1.2/24" in capsys.readouterr().out
 
 
@@ -290,18 +304,14 @@ def test_ipclaim_assigns_prefix_vrf_to_claimed_address():
     """Claiming from a VRF prefix must create the address in that VRF."""
     command = _command(IpClaimSubCommand, ["192.168.1.0/24", "vrf-host.example.com"])
     vrf = MagicMock(id=7)
-    prefix = MagicMock(id=1)
-    prefix.vrf = vrf
-    command.netbox.ipam.prefixes.filter.return_value = [prefix]
-    command.netbox.ipam.ip_addresses.filter.side_effect = [[], iter([])]
-    result = MagicMock()
-    result.address = "192.168.1.1/24"
-    command.netbox.ipam.ip_addresses.create.return_value = result
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command, vrf=vrf)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([])
+    _available_ips_response(command, {"id": 5, "address": "192.168.1.1/24"})
     command.netbox.plugins.netbox_dns.records.filter.return_value = iter([MagicMock()])
 
     command.run()
 
-    assert command.netbox.ipam.ip_addresses.create.call_args.kwargs["vrf"] == 7
+    assert command.netbox.http_session.post.call_args.kwargs["json"]["vrf"] == 7
 
 
 def test_used_addresses_are_scoped_to_prefix_vrf():
@@ -365,3 +375,200 @@ def test_ipclaim_json_envelope(capsys):
     assert payload["data"]["address"] == "192.168.1.7/24"
     assert payload["data"]["summary"]["created"] == 1
     assert payload["data"]["operations"][0]["action"] == "created"
+
+
+def _existing_address(addr_id=9, address="192.168.1.9/24", dns_name="host5.example.com"):
+    """Build a mock for an existing claimed address."""
+    obj = MagicMock()
+    obj.id = addr_id
+    obj.address = address
+    obj.dns_name = dns_name
+    return obj
+
+
+def test_ipclaim_reuse_existing_returns_unchanged(capsys):
+    """--reuse-existing returns the existing claim as unchanged."""
+    command = _command(
+        IpClaimSubCommand, ["192.168.1.0/24", "host5.example.com", "--reuse-existing", "--json"]
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([_existing_address()])
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["id"] == 9
+    assert payload["data"]["address"] == "192.168.1.9/24"
+    assert payload["data"]["operations"][0]["action"] == "unchanged"
+    command.netbox.ipam.ip_addresses.create.assert_not_called()
+    command.netbox.http_session.post.assert_not_called()
+
+
+def test_ipclaim_reuse_existing_matching_address(capsys):
+    """--reuse-existing + matching --address is also unchanged."""
+    command = _command(
+        IpClaimSubCommand,
+        ["192.168.1.0/24", "host5.example.com", "--reuse-existing", "--address", "192.168.1.9"],
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([_existing_address()])
+
+    command.run()
+
+    out = capsys.readouterr().out
+    assert "192.168.1.9/24" in out
+
+
+def test_ipclaim_reuse_existing_address_mismatch(caplog):
+    """--reuse-existing + mismatched --address is a distinct conflict."""
+    command = _command(
+        IpClaimSubCommand,
+        ["192.168.1.0/24", "host5.example.com", "--reuse-existing", "--address", "192.168.1.10"],
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([_existing_address()])
+
+    with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
+
+    assert excinfo.value.code == 5
+    assert "not requested address" in caplog.text
+
+
+def test_ipclaim_existing_lookup_scoped_to_vrf():
+    """The existing-FQDN lookup is scoped to the prefix's VRF."""
+    command = _command(IpClaimSubCommand, ["192.168.1.0/24", "vrf.example.com", "--address", "192.168.1.10"])
+    vrf = MagicMock(id=7)
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command, vrf=vrf)]
+    command.netbox.ipam.ip_addresses.filter.return_value = iter([])
+    result = MagicMock()
+    result.id = 1
+    result.address = "192.168.1.10/24"
+    command.netbox.ipam.ip_addresses.create.return_value = result
+    command.netbox.plugins.netbox_dns.records.filter.return_value = iter([MagicMock()])
+
+    command.run()
+
+    first_call = command.netbox.ipam.ip_addresses.filter.call_args_list[0]
+    assert first_call.kwargs["vrf_id"] == 7
+    assert first_call.kwargs["dns_name"] == "vrf.example.com"
+
+
+def test_ipclaim_read_only_rejected():
+    """read_only config blocks ipclaim with exit 5."""
+    command = _command(IpClaimSubCommand, ["192.168.1.0/24", "ro.example.com"])
+    command.netbox.nbcli.conf = types.SimpleNamespace(nbcli={"read_only": True})
+
+    with pytest.raises(SystemExit) as excinfo:
+        command.run()
+
+    assert excinfo.value.code == 5
+
+
+from nbcli.commands.prefixclaim import PrefixClaimSubCommand
+
+
+def test_prefixclaim_parser_options():
+    """The prefixclaim parser accepts the documented options."""
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    command = PrefixClaimSubCommand(subparsers)
+    option_strings = [
+        option for action in command.parser._actions for option in action.option_strings
+    ]
+    for option in ("--length", "--description", "--status", "--reuse-existing", "--json"):
+        assert option in option_strings
+
+
+def test_prefixclaim_allocates_via_available_prefixes(capsys):
+    """prefixclaim POSTs to the parent's available-prefixes endpoint."""
+    command = _command(
+        PrefixClaimSubCommand,
+        ["10.0.0.0/16", "--length", "24", "--description", "dc1 access"],
+    )
+    command.netbox.ipam.prefixes.filter.return_value = [_prefix_mock(command)]
+    _available_ips_response(command, {"id": 12, "prefix": "10.0.5.0/24"})
+
+    command.run()
+
+    args, kwargs = command.netbox.http_session.post.call_args
+    assert "available-prefixes" in args[0]
+    assert kwargs["json"] == {
+        "prefix_length": 24,
+        "description": "dc1 access",
+        "status": "active",
+    }
+    assert "10.0.5.0/24" in capsys.readouterr().out
+
+
+def test_prefixclaim_reuse_existing_unchanged(capsys):
+    """--reuse-existing returns the matching child prefix as unchanged."""
+    command = _command(
+        PrefixClaimSubCommand,
+        ["10.0.0.0/16", "--length", "24", "--description", "dc1", "--reuse-existing", "--json"],
+    )
+    command.netbox.ipam.prefixes.filter.side_effect = [
+        [_prefix_mock(command)],
+        iter([types.SimpleNamespace(id=33, prefix="10.0.9.0/24", description="dc1")]),
+    ]
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["id"] == 33
+    assert payload["data"]["prefix"] == "10.0.9.0/24"
+    assert payload["data"]["operations"][0]["action"] == "unchanged"
+    command.netbox.http_session.post.assert_not_called()
+
+
+def test_prefixclaim_reuse_requires_description(caplog):
+    """--reuse-existing without --description is invalid input."""
+    command = _command(
+        PrefixClaimSubCommand, ["10.0.0.0/16", "--length", "24", "--reuse-existing"]
+    )
+
+    with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
+
+    assert excinfo.value.code == 2
+    assert "requires --description" in caplog.text
+
+
+def test_prefixclaim_invalid_length(caplog):
+    """--length must be larger than the parent and within family bounds."""
+    for bad in ("8", "16", "33"):
+        command = _command(
+            PrefixClaimSubCommand, ["10.0.0.0/16", "--length", bad]
+        )
+        with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
+            with pytest.raises(SystemExit) as excinfo:
+                command.run()
+        assert excinfo.value.code == 2
+    assert "Invalid length" in caplog.text
+
+
+def test_prefixclaim_reuse_ambiguous_conflict(caplog):
+    """Multiple matching child prefixes are an ambiguity conflict."""
+    command = _command(
+        PrefixClaimSubCommand,
+        ["10.0.0.0/16", "--length", "24", "--description", "dc1", "--reuse-existing"],
+    )
+    children = [
+        types.SimpleNamespace(id=1, prefix="10.0.1.0/24", description="dc1"),
+        types.SimpleNamespace(id=2, prefix="10.0.2.0/24", description="dc1"),
+    ]
+    command.netbox.ipam.prefixes.filter.side_effect = [
+        [_prefix_mock(command)],
+        iter(children),
+    ]
+
+    with caplog.at_level(logging.CRITICAL, logger="nbcli.test"):
+        with pytest.raises(SystemExit) as excinfo:
+            command.run()
+
+    assert excinfo.value.code == 5
+    assert "Multiple child prefixes" in caplog.text

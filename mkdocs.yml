@@ -18,6 +18,7 @@ nav:
     - schema: commands/schema.md
     - ipblocks: commands/ipblocks.md
     - ipclaim: commands/ipclaim.md
+    - prefixclaim: commands/prefixclaim.md
     - shell: commands/shell.md
   - Extend:
     - Views: extend/views.md

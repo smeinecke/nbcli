@@ -1,7 +1,7 @@
 """Semantic command errors and exit-code mapping."""
 
 import yaml
-from pynetbox.core.query import ParameterValidationError, RequestError
+from pynetbox.core.query import AllocationError, ParameterValidationError, RequestError
 
 EXIT_SUCCESS = 0
 EXIT_ERROR = 1
@@ -83,6 +83,8 @@ def exception_metadata(exc):
         return "filter_validation_error", EXIT_VALIDATION, {"error": str(exc)}
     if isinstance(exc, RequestError):
         return request_error_metadata(exc)
+    if isinstance(exc, AllocationError):
+        return "conflict", EXIT_CONFLICT, {"error": str(exc)}
     if isinstance(exc, FileNotFoundError):
         return "not_found", EXIT_NOT_FOUND, {"filename": exc.filename}
     if isinstance(exc, (AssertionError, ValueError, yaml.YAMLError)):
