@@ -1087,3 +1087,46 @@ def test_require_confirmation_abort_on_wrong_answer():
         )
 
     assert f.action_failed is True
+
+
+def test_eof_hint_with_require_confirmation():
+    """A non-tty EOF with require_confirmation does not misleadingly suggest -y."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    with patch("builtins.input", side_effect=EOFError):
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+            yes=True,
+            require_confirmation=True,
+        )
+
+    assert f.action_failed is True
+    assert "no terminal is available" in f.failure_message
+    assert "'-y'" not in f.failure_message
+
+
+def test_eof_hint_without_require_confirmation_suggests_yes():
+    """Without require_confirmation the EOF hint still suggests -y."""
+    nb = _netbox()
+    ep = nb.ipam.ip_addresses
+    ep.count.return_value = 1
+    ep.filter.return_value = _address_records("10.0.0.1/24")
+
+    with patch("builtins.input", side_effect=EOFError):
+        f = Filter(
+            nb,
+            "address",
+            logging.getLogger("nbcli.test"),
+            args=["10.0.0.1"],
+            delete=True,
+        )
+
+    assert f.action_failed is True
+    assert "'-y'" in f.failure_message

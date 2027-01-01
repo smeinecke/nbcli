@@ -291,7 +291,13 @@ class Filter:
         try:
             ans = input(prompt)
         except EOFError:
-            self._fail("Aborting! Confirmation required - re-run with '-y'/'--yes'.")
+            if self.require_confirmation:
+                self._fail(
+                    "Aborting! This instance requires interactive confirmation"
+                    " and no terminal is available."
+                )
+            else:
+                self._fail("Aborting! Confirmation required - re-run with '-y'/'--yes'.")
             return False
         if ans.lower() != "yes":
             self._fail("Aborting!")

@@ -2,20 +2,40 @@
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
 import requests
+import urllib3
 import yaml
 
 from nbcli import __version__
 from nbcli.commands.base import BaseSubCommand
 from nbcli.core.config import Config, build_http_session
 from nbcli.core.errors import EXIT_AUTH, EXIT_ERROR, EXIT_INVALID_INPUT
-from nbcli.core.schema import _auth_headers, _cache_key, _token_is_v2
+from nbcli.core.schema import SCHEMA_CACHE_VERSION, _auth_headers, _cache_key, _token_is_v2
 from nbcli.core.utils import get_nbcli_dir
 
 PROBE_TIMEOUT = 10
+
+
+def _yaml_error_brief(exc):
+    """Describe a YAML error by position and problem, never line content.
+
+    PyYAML error strings echo the offending config line verbatim, which can
+    disclose secrets such as tokens - report only the position instead.
+    """
+    problem = getattr(exc, "problem", None)
+    mark = getattr(exc, "problem_mark", None)
+    bits = []
+    if problem:
+        bits.append(str(problem))
+    if mark is not None:
+        bits.append("line %d, column %d" % (mark.line + 1, mark.column + 1))
+    if bits:
+        return "; ".join(bits)
+    return type(exc).__name__
 
 
 class Check:
@@ -128,7 +148,7 @@ class DoctorSubCommand(BaseSubCommand):
                 Check("config_file", "fail", "%s not found - run 'nbcli init'" % config_path)
             )
         except yaml.YAMLError as exc:
-            checks.append(Check("config_file", "fail", "invalid YAML: %s" % exc))
+            checks.append(Check("config_file", "fail", "invalid YAML: %s" % _yaml_error_brief(exc)))
         else:
             if not isinstance(raw, dict):
                 checks.append(Check("config_file", "fail", "user_config.yml is not a mapping"))
@@ -194,6 +214,8 @@ class DoctorSubCommand(BaseSubCommand):
 
         session = build_http_session(getattr(conf, "requests", {}) if conf else {})
         session.headers["User-Agent"] = f"nbcli/{__version__}"
+        if session.verify is False:
+            urllib3.disable_warnings()
         headers = {"Accept": "application/json"}
         headers.update(_auth_headers(token))
         status_url = url.rstrip("/") + "/api/status/"
@@ -314,6 +336,16 @@ class DoctorSubCommand(BaseSubCommand):
             )
             return
 
+        if wrapper.get("format") != SCHEMA_CACHE_VERSION or wrapper.get("base_url") != base_url:
+            checks.append(
+                Check(
+                    "schema_cache",
+                    "warn",
+                    "cache incompatible with this nbcli version - schema use will refetch it",
+                )
+            )
+            return
+
         fetched_at = wrapper.get("fetched_at")
         cached_version = wrapper.get("version")
         live_version = self._netbox_version
@@ -324,7 +356,15 @@ class DoctorSubCommand(BaseSubCommand):
         if isinstance(fetched_at, (int, float)):
             detail_bits.append("age %ds" % int(time.time() - fetched_at))
 
-        if live_version and cached_version and cached_version != live_version:
+        # NetBox writes info.version like "4.7.8 (4.7)" or
+        # "4.7.8-Docker-5.1.2 (4.7)" into the schema document while
+        # /api/status/ reports plain "4.7.8" - compare only the leading
+        # semver of the cached schema.
+        cached_release = None
+        if cached_version:
+            match = re.match(r"\d+\.\d+\.\d+", str(cached_version))
+            cached_release = match.group(0) if match else str(cached_version)
+        if live_version and cached_release and cached_release != live_version:
             detail = "; ".join(detail_bits + ["server is %s" % live_version])
             checks.append(
                 Check("schema_cache", "warn", "cached schema version differs - " + detail)

@@ -290,3 +290,73 @@ def test_doctor_never_prints_token(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "nbt_test" not in out
     assert "0123456789abcdef" not in out
+
+
+def test_doctor_schema_cache_netbox_version_format_passes(tmp_path, monkeypatch, capsys):
+    """A cache recording NetBox's real "4.7.0 (4.7)" info.version is not a mismatch."""
+    _prepare(tmp_path, monkeypatch)
+    _write_cache(tmp_path, "http://localhost:8080", version="4.7.0-Docker-5.1.2 (4.7)")
+    _mock_session(monkeypatch)
+    command = _command(["--json"])
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    statuses = {c["name"]: c["status"] for c in payload["data"]["checks"]}
+    assert statuses["schema_cache"] == "pass"
+
+
+def test_doctor_schema_cache_incompatible_format_warns(tmp_path, monkeypatch, capsys):
+    """A cache wrapper from a different format version warns."""
+    _prepare(tmp_path, monkeypatch)
+    _write_cache(tmp_path, "http://localhost:8080")
+    # corrupt the format marker after writing
+    from nbcli.core.schema import _cache_key
+
+    path = tmp_path / "cache" / ("openapi-%s.json" % _cache_key("http://localhost:8080/api"))
+    wrapper = json.loads(path.read_text())
+    wrapper["format"] = 99
+    path.write_text(json.dumps(wrapper))
+    _mock_session(monkeypatch)
+    command = _command(["--json"])
+
+    command.run()
+
+    payload = json.loads(capsys.readouterr().out)
+    checks = {c["name"]: c for c in payload["data"]["checks"]}
+    assert checks["schema_cache"]["status"] == "warn"
+    assert "incompatible" in checks["schema_cache"]["detail"]
+
+
+def test_doctor_yaml_error_does_not_leak_content(tmp_path, monkeypatch, capsys):
+    """A malformed config reports position only - never the offending line."""
+    bad = (
+        "pynetbox:\n"
+        "  url: http://localhost:8080\n"
+        '  token: "nbt_test.supersecretvalue0123456789abcdef\n'
+        "  extra: [unbalanced\n"
+    )
+    _prepare(tmp_path, monkeypatch, config=bad)
+    command = _command(["--json"])
+
+    with pytest.raises(SystemExit):
+        command._pre_run_(command.args)
+
+    out = capsys.readouterr().out
+    assert "supersecretvalue" not in out
+    assert "invalid YAML" in out
+
+
+def test_yaml_error_brief_positions():
+    """_yaml_error_brief includes problem and position but no content."""
+    import yaml as _yaml
+
+    from nbcli.commands.doctor import _yaml_error_brief
+
+    bad = "a: 1\n  b: supersecretline\n"
+    try:
+        _yaml.safe_load(bad)
+    except _yaml.YAMLError as exc:
+        brief = _yaml_error_brief(exc)
+    assert "supersecretline" not in brief
+    assert "line" in brief

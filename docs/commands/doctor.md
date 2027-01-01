@@ -29,12 +29,16 @@ diagnose broken setups).
 | `reachability` | the instance answers HTTP at all |
 | `authentication` | `/api/status/` returns 200 with the token |
 | `netbox_version` | server version reported; warns below NetBox 4.x |
-| `write_permission` | OPTIONS metadata allows `POST` (passes trivially when `read_only` is set) |
+| `write_permission` | OPTIONS metadata on `/api/ipam/ip-addresses/` allows `POST` (passes trivially when `read_only` is set) |
 | `plugins` | configured `nbcli.plugins` exist on the server |
 | `schema_cache` | cached OpenAPI schema is fresh and matches the server version |
 
 Every check reports `pass`, `warn`, `fail`, or `skip` (when a prerequisite
 failed). Warnings never affect the exit code.
+
+Note that `write_permission` is a heuristic: NetBox permissions are per model,
+so the probe against the IPAM ip-address endpoint can pass although the token
+may not write elsewhere (or the reverse).
 
 ## Example output
 
